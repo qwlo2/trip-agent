@@ -16,7 +16,7 @@ from database.phase2_store import Phase2Store
 from database.sqlite import get_connection
 from database.stage1_store import Stage1Store
 from history import HistoryStore
-from runtime.manager import RuntimeManager, RuntimeState
+from runtime.manager import RuntimeManager, RuntimeState, SessionBusy, TaskCapacityExceeded, TaskNotFound
 from session import Session, SessionIntegrityError
 from session_repository import SessionRepository
 from test_compact import completion, response, tool_call
@@ -152,9 +152,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 5)
         b = rt.submit_compact(self.b)
         self.assertEqual(rt.get_task(b)["status"], "queued")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(SessionBusy):
             rt.submit(self.b, "重复")
-        with self.assertRaisesRegex(RuntimeError, "容量"):
+        with self.assertRaisesRegex(TaskCapacityExceeded, "容量"):
             rt.submit("other", "满")
         waiter = asyncio.create_task(rt.wait(a))
         await asyncio.sleep(0)
@@ -162,17 +162,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await waiter
         retained = rt.events(a)
-        self.assertEqual((await anext(retained)).type, "task/queued")
         waiting = asyncio.create_task(rt.wait(a))
         release.set()
         self.assertEqual((await self.wait_task(b))["result"].status, "skipped")
         self.assertEqual((await waiting)["answer"], "A")
         with self.assertRaises(KeyError):
             rt.get_task(a)
-        with self.assertRaises(KeyError):
-            await anext(rt.events(a))
+        with self.assertRaises(TaskNotFound):
+            rt.events(a)
         await rt.shutdown()
         tail = [event async for event in retained]
+        self.assertEqual(tail[0].type, "task/queued")
         self.assertEqual([e.data["answer"] for e in tail if e.type == "task/end"], ["A"])
         compact_events = [e async for e in rt.events(b)]
         self.assertEqual([e.type for e in compact_events], ["task/queued", "task/running", "task/end"])

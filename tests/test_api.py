@@ -1,0 +1,256 @@
+"""HTTP 接口使用临时目录和真实 Runtime，模型与 MCP 离线。"""
+
+import asyncio
+import json
+import os
+import socket
+import unittest
+from contextlib import AsyncExitStack, asynccontextmanager
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, patch
+
+from fastapi import FastAPI
+import httpx
+import uvicorn
+
+import server
+from data_paths import get_data_paths
+from runtime.manager import RuntimeManager
+from session import SessionIntegrityError
+from session_repository import LogCleanupError
+from test_compact import completion
+from tool_executor import ToolExecutor
+
+
+def frames(text):
+    """逐帧读取 SSE，遇到未转义的正文换行时解析会失败。"""
+    result = []
+    for block in text.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines())
+        result.append((int(fields["id"]), fields["event"], json.loads(fields["data"])))
+    return result
+
+
+@asynccontextmanager
+async def loopback(app):
+    """监听系统分配的本地端口；startup 完成后才让测试建立真实连接。"""
+    ready = asyncio.Event()
+
+    class LocalServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            ready.set()
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        config = uvicorn.Config(app, lifespan="off", ws="none", log_config=None, access_log=False)
+        service = LocalServer(config)
+        serving = asyncio.create_task(service.serve(sockets=[sock]))
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{sock.getsockname()[1]}", trust_env=False,
+                                         timeout=5) as client:
+                yield client
+        finally:
+            service.should_exit = True
+            await asyncio.wait_for(serving, 6)
+
+
+class ApiTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.stack = AsyncExitStack()
+        self.addAsyncCleanup(self.stack.aclose)
+        tmp = self.stack.enter_context(TemporaryDirectory())
+        self.stack.enter_context(patch.dict(os.environ, DSH_DATA_DIR=tmp))
+        get_data_paths.cache_clear()
+        self.stack.callback(get_data_paths.cache_clear)
+        self.model = AsyncMock()
+        self.model.ask_stream.return_value = completion("回答")
+        self.app = server.app
+
+        def make(directory):
+            return RuntimeManager(directory, max_pending_tasks=2, max_completed_tasks=1,
+                                  client_factory=lambda: self.model,
+                                  executor_factory=lambda: ToolExecutor(include_amap=False))
+
+        factory = self.stack.enter_context(patch.object(server, "RuntimeManager", side_effect=make))
+        await self.stack.enter_async_context(self.app.router.lifespan_context(self.app))
+        factory.assert_called_once()
+        self.rt = self.app.state.runtime
+        self.http = await self.stack.enter_async_context(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://localhost:8000"))
+        self.release = asyncio.Event()
+        self.stack.callback(self.release.set)
+
+    async def create(self, name="旅行"):
+        response = await self.http.post("/sessions", json={"name": name})
+        self.assertEqual(response.status_code, 201)
+        return response.json()["session_id"]
+
+    async def submit(self, sid):
+        response = await self.http.post(f"/sessions/{sid}/tasks", json={"question": "杭州"})
+        self.assertEqual((response.status_code, response.json()["status"]), (202, "queued"))
+        return response.json()["task_id"]
+
+    async def test_sessions_and_lifespan(self):
+        h = await self.http.get("/health")
+        self.assertEqual((h.status_code, h.json()), (200, {"status": "running"}))
+        a, b = await self.create(), await self.create("B")
+        rows = (await self.http.get("/sessions")).json()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(set(rows[0]), {"session_id", "name", "is_archived", "usage", "created_at"})
+        before = next(r["usage"] for r in rows if r["session_id"] == a)
+        self.assertEqual((await self.http.post(f"/sessions/{a}/open")).json()["session_id"], a)
+        first = (await self.http.get("/sessions?limit=1")).json()
+        self.assertEqual((len(first), first[0]["usage"], first[0]["session_id"]), (1, before + 1, a))
+        self.assertEqual((await self.http.get("/sessions?limit=1&offset=1")).json()[0]["session_id"], b)
+        for value, changed in [(True, True), (True, False), (False, True)]:
+            self.assertEqual((await self.http.patch(f"/sessions/{a}", json={"archived": value})).json(),
+                             {"changed": changed})
+            self.assertEqual(len((await self.http.get("/sessions")).json()), 1 if value else 2)
+        self.assertEqual((await self.http.patch("/sessions/missing", json={"archived": True})).json(), {"changed": False})
+        self.assertEqual((await self.http.post("/sessions/missing/open")).status_code, 404)
+        self.assertEqual((await self.http.delete(f"/sessions/{a}")).status_code, 204)
+        self.assertEqual((await self.http.delete(f"/sessions/{a}")).status_code, 404)
+        await self.stack.aclose()
+        self.model.close.assert_awaited_once()
+
+    async def test_start_failure(self):
+        fresh = FastAPI(lifespan=server.lifespan)
+        with patch("runtime.manager.MemoryManager.recover", side_effect=RuntimeError("startup")), self.assertRaisesRegex(
+            RuntimeError, "startup"
+        ):
+            async with fresh.router.lifespan_context(fresh):
+                self.fail("启动失败后不应进入服务阶段")
+        self.assertFalse(hasattr(fresh.state, "runtime"))
+        self.model.close.assert_awaited_once()
+
+    async def test_security_and_safe_errors(self):
+        for headers, status in [({"Host": "external.test"}, 400), ({"Host": "127.0.0.1"}, 200),
+                                ({"Origin": "http://localhost:8000"}, 200), ({"Origin": "null"}, 403),
+                                ({"Origin": "http://external.test"}, 403), ({"Origin": "http://localhost"}, 403)]:
+            self.assertEqual((await self.http.get("/health", headers=headers)).status_code, status)
+        secret = "fictional-secret-detail"
+        for method, url, kwargs in [
+            ("POST", "/sessions", {"json": {"name": "  "}}),
+            ("POST", "/sessions", {"json": {"name": {"key": secret}}}),
+            ("POST", "/sessions/a/tasks", {"json": {"question": " "}}),
+            ("PATCH", "/sessions/a", {"json": {"archived": "true"}}),
+            ("GET", "/tasks/%20", {}), ("GET", "/sessions?limit=101", {}), ("GET", "/sessions?offset=-1", {}),
+        ]:
+            result = await self.http.request(method, url, **kwargs)
+            self.assertEqual((result.status_code, result.json()), (422, {"detail": "请求参数无效"}))
+        for fault, status, detail in [(KeyError(secret), 500, "服务处理请求失败"),
+                                      (ValueError(secret), 500, "服务处理请求失败"),
+                                      (SessionIntegrityError(secret), 409, "会话状态异常，当前无法继续使用"),
+                                      (LogCleanupError(secret), 500, "会话目录记录已删除，本地日志清理失败")]:
+            with patch.object(self.rt, "delete_session", side_effect=fault):
+                result = await self.http.delete("/sessions/a")
+                self.assertEqual((result.status_code, result.json()), (status, {"detail": detail}))
+        await self.rt.shutdown()
+        self.assertEqual((await self.http.get("/health")).status_code, 503)
+        self.assertEqual((await self.http.post("/sessions", json={"name": "A"})).status_code, 503)
+
+    async def test_terminal_replay_gap_and_cursor(self):
+        async def model(*args, on_delta, **kwargs):
+            for _ in range(520):
+                on_delta("甲\n乙")
+            return completion("答案")
+
+        self.model.ask_stream.side_effect = model
+        sid = await self.create()
+        key = await self.submit(sid)
+        await asyncio.wait_for(self.rt.wait(key), 5)
+        url = f"/tasks/{key}/events"
+        r = await self.http.get(url)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("text/event-stream"))
+        events = frames(r.text)
+        gap, start, end = events[0], events[1], events[-1]
+        self.assertEqual(gap, (start[0] - 1, "stream/gap", {"missing_from": 1, "missing_to": start[0] - 1}))
+        self.assertEqual(start[2]["delta"], "甲\n乙")
+        self.assertEqual([e[2]["answer"] for e in events if e[1] == "task/end"], ["答案"])
+        replay = await self.http.get(url + "?after=invalid", headers={"Last-Event-ID": str(end[0] - 1)})
+        self.assertEqual(frames(replay.text), [end])
+        self.assertEqual((await self.http.get(url, params={"after": end[0]})).status_code, 204)
+        for cursor in ("", "-1", "1.5", "1_0", str(end[0] + 1)):
+            self.assertEqual((await self.http.get(url, params={"after": cursor})).status_code, 422)
+        compact = await self.http.post(f"/sessions/{sid}/compact")
+        self.assertEqual(compact.status_code, 202)
+        compact_id = compact.json()["task_id"]
+        await asyncio.wait_for(self.rt.wait(compact_id), 5)
+        task = (await self.http.get(f"/tasks/{compact_id}")).json()
+        self.assertEqual(task["result"]["status"], "skipped")
+        self.assertEqual((await self.http.get("/tasks")).json(), [task])
+        for method, path in [("GET", url), ("GET", f"/tasks/{key}"), ("POST", f"/tasks/{key}/cancel")]:
+            self.assertEqual((await self.http.request(method, path)).status_code, 404)
+        missing = await self.submit("does-not-exist")
+        await asyncio.wait_for(self.rt.wait(missing), 5)
+        end = frames((await self.http.get(f"/tasks/{missing}/events")).text)[-1][2]
+        self.assertEqual((end["status"], end["error"]), ("failed", "会话不存在"))
+
+    async def test_failed_task_sse_uses_safe_snapshot(self):
+        self.model.ask_stream.side_effect = RuntimeError("fictional-private-response")
+        key = await self.submit(await self.create())
+        await asyncio.wait_for(self.rt.wait(key), 5)
+        response = await self.http.get(f"/tasks/{key}/events")
+        self.assertNotIn("fictional-private-response", response.text)
+        _, kind, snapshot = frames(response.text)[-1]
+        self.assertEqual((kind, snapshot["status"], snapshot["error"]),
+                         ("task/end", "failed", "任务执行失败，请查看服务端日志"))
+
+    async def test_live_disconnect_capacity_cancel_and_concurrent_sessions(self):
+        entered = [asyncio.Event(), asyncio.Event()]
+        calls = iter(entered)
+        owner_loop = asyncio.get_running_loop()
+
+        async def model(*args, on_delta, **kwargs):
+            self.assertIs(asyncio.get_running_loop(), owner_loop)
+            on_delta("实时\n正文")
+            next(calls).set()
+            await asyncio.wait_for(self.release.wait(), 5)
+            return completion("B")
+
+        self.model.ask_stream.side_effect = model
+        a, b = await self.create(), await self.create("B")
+        key = await self.submit(a)
+        await asyncio.wait_for(entered[0].wait(), 5)
+        url = f"/tasks/{key}/events"
+        async with loopback(self.app) as http:
+            async with http.stream("GET", url) as live:
+                self.assertEqual(live.status_code, 200)
+                block = []
+                lines = live.aiter_lines()
+                async for line in lines:
+                    if line:
+                        block.append(line)
+                        continue
+                    seq, kind, data = frames("\n".join(block))[0]
+                    block.clear()
+                    if kind == "llm/content_delta":
+                        self.assertEqual(data["delta"], "实时\n正文")
+                        break
+                # 当前 seq 尚无后继。真实 TCP 客户端应立即收到响应头。
+                async with http.stream("GET", url, headers={"Last-Event-ID": str(seq)}) as idle:
+                    self.assertEqual(idle.status_code, 200)
+                self.assertEqual((await http.get(f"/tasks/{key}")).json()["status"], "running")
+                second = await self.submit(b)
+                await asyncio.wait_for(entered[1].wait(), 5)
+                for method, path, body in [("DELETE", f"/sessions/{a}", None),
+                                           ("PATCH", f"/sessions/{a}", {"archived": True}),
+                                           ("POST", f"/sessions/{a}/tasks", {"question": "重复"})]:
+                    self.assertEqual((await http.request(method, path, json=body)).status_code, 409)
+                self.assertEqual((await http.post("/sessions/c/compact")).status_code, 429)
+                cancel = await http.post(f"/tasks/{key}/cancel")
+                self.assertEqual(cancel.json(), {"accepted": True, "status": "cancelling"})
+                self.assertFalse((await http.post(f"/tasks/{key}/cancel")).json()["accepted"])
+                self.assertEqual((await asyncio.wait_for(self.rt.wait(key), 5))["status"], "cancelled")
+                tail = frames((await http.get(url, params={"after": seq})).text)
+                self.assertEqual([e[1] for e in tail], ["task/cancelling", "task/end"])
+                self.assertEqual(tail[-1][2]["status"], "cancelled")
+                self.release.set()
+                self.assertEqual((await asyncio.wait_for(self.rt.wait(second), 5))["answer"], "B")
+                self.assertEqual((await http.get(url)).status_code, 404)
+                remaining = frames("\n".join([line async for line in lines]))
+                self.assertEqual(remaining, tail)

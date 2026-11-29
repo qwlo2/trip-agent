@@ -67,6 +67,60 @@ VS Code 的默认 Python 解释器已配置为 `.venv/bin/python`。若仍提示
 每个会话同时接受一个 Turn 或手动压缩。默认并发执行 4 个任务，最多接收 32 个排队和运行中的任务，
 保留最近 128 条终态记录。Turn 内按顺序执行工具，最多请求模型 30 步。
 
+### 本地 HTTP 服务
+
+在受信任的本机环境使用 REST 和 SSE。安装依赖后，在项目根目录启动服务，打开
+`http://127.0.0.1:8000/docs` 查看 Swagger UI。
+
+```bash
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+**一个数据目录同一时间只运行一个 Runtime。** 使用 HTTP 服务前，先退出指向同一
+`DSH_DATA_DIR` 的 CLI 或其他 Uvicorn 实例。使用独立 CLI 时仍运行 `.venv/bin/python main.py`。
+`--workers 1` 仅限制当前实例，项目没有跨进程锁。请勿启用 reload、多 Worker 或公网监听。
+服务只接受 `127.0.0.1` 和 `localhost` Host。有 Origin 头的请求必须与当前服务同源；
+本地脚本可以省略 Origin。服务没有登录，Task ID 仅标识任务，不能用作身份凭证。
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| GET | `/health` | Runtime 正在接收操作时返回 200，否则 503；此检查不访问上游服务 |
+| POST | `/sessions` | 传入 `name`，返回 201 和会话 ID |
+| GET | `/sessions?limit=25&offset=0` | 分页查询未归档会话，limit 最大 100 |
+| POST | `/sessions/{id}/open` | 记录打开次数 |
+| PATCH | `/sessions/{id}` | 传入布尔值 `archived`，返回 `changed`；未变化或不存在均为 false |
+| DELETE | `/sessions/{id}` | 删除成功返回 204 |
+| POST | `/sessions/{id}/tasks` | 传入 `question`，返回 202 和任务 ID |
+| POST | `/sessions/{id}/compact` | 提交独立压缩，返回 202 |
+| GET | `/tasks` | 查询仍保留的任务快照 |
+| GET | `/tasks/{id}` | 查询状态、回答、压缩结果或错误 |
+| POST | `/tasks/{id}/cancel` | 返回是否接受取消及当前状态 |
+| GET | `/tasks/{id}/events` | SSE 实时订阅及有限重放 |
+
+```bash
+base=http://127.0.0.1:8000
+curl -sS "$base/sessions" -H 'Content-Type: application/json' -d '{"name":"杭州旅行"}'
+# 将 SID、TID 分别设为上一步响应中的 session_id、task_id
+curl -sS "$base/sessions/$SID/tasks" -H 'Content-Type: application/json' -d '{"question":"规划杭州三日游"}'
+curl -N "$base/tasks/$TID/events"
+curl -N -H 'Last-Event-ID: 10' "$base/tasks/$TID/events"
+curl -X POST "$base/tasks/$TID/cancel"
+```
+
+202 表示任务已登记。会话在执行阶段加载，因此不存在的会话也可能先返回 202，随后任务以
+`failed` 结束。重复取消返回 `accepted=false`；最终状态请读取任务快照或 `task/end`。
+
+SSE 的 `id` 是任务内的 seq，`event` 为事件类型，`data` 是一份 JSON。
+`llm/content_delta` 是当前 Step 的临时正文，最终回答以 `task/end` 为准。重连时优先使用
+`Last-Event-ID`，其次使用 `?after=N`，默认从 0 开始。缓存缺口用 `stream/gap` 标明缺失范围。
+非法游标返回 422，已读完终态返回 204。浏览器应在收到 `task/end` 后关闭 EventSource。
+任务从 Registry 回收后，新查询或订阅返回 404，已建立的订阅仍可读完。
+
+断开 SSE 只结束当前订阅。长时间没有新事件属于正常情况。服务退出时，Uvicorn 先处理现有连接，
+随后 lifespan 等待 Runtime 排空前台任务、管理操作和后台记忆工作，再关闭共享客户端。
+如果业务任务或底层 worker 长期未结束，正常关闭会继续等待。
+
 ### 数据目录
 
 `DSH_DATA_DIR` 默认为 `./data`，可在 `.env` 中设置，也可用同名系统环境变量覆盖。
@@ -379,6 +433,6 @@ Agent 应检查结束原因；无效的工具参数 JSON 会直接抛出解析�
 网络和 API 错误保留 SDK 原始异常，由调用方处理。
 前台任务失败时，查询、等待和终止事件共用 `TaskRecord.error` 的固定提示。Runtime 的 ERROR 日志记录任务 ID 和异常类型。DEBUG 日志包含原始异常和调用栈，仅供受信任的内部调试环境使用。
 
-接入 FastAPI 时，HTTP 层需将参数错误、任务或会话不存在、会话占用、Runtime 拒绝操作、会话管理失败及未知服务端异常映射为安全响应。不得向 HTTP 客户端返回任意异常的原文或 traceback。
+FastAPI 的 HTTP 层将参数错误、任务或会话不存在、会话占用、Runtime 拒绝操作、会话管理失败及未知服务端异常映射为安全响应。不得向 HTTP 客户端返回任意异常的原文或 traceback。
 
 如已有 SDK `ChatCompletion` 对象，可直接调用 `AsyncTripClient.parse_response(response)`。

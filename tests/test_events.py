@@ -35,7 +35,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e async for e in buffer.subscribe(2)], [])
         for cursor in (-1, 3, True, 1.0):
             with self.assertRaises(ValueError):
-                await anext(buffer.subscribe(cursor))
+                buffer.subscribe(cursor)
 
     async def test_count_and_byte_eviction_terminal_exemption_and_gaps(self):
         buffer = TaskEventBuffer("a")

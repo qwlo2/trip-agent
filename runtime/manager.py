@@ -21,6 +21,22 @@ from session_repository import LogCleanupError, SessionNotFound, SessionReposito
 from tool_executor import ToolExecutor
 
 
+class RuntimeNotAccepting(RuntimeError):
+    """Runtime 当前不接收新操作。"""
+
+
+class SessionBusy(RuntimeError):
+    """会话已被其他操作占用。"""
+
+
+class TaskCapacityExceeded(RuntimeError):
+    """已接受的前台任务数达到上限。"""
+
+
+class TaskNotFound(KeyError):
+    """任务不存在或已回收。"""
+
+
 class RuntimeState(str, Enum):
     CREATED = "created"
     RUNNING = "running"
@@ -88,14 +104,14 @@ class RuntimeManager:
     def _accepting(self) -> None:
         """确认 Runtime 处于运行状态，可以接收新的前台任务或管理操作。"""
         if self.state != RuntimeState.RUNNING:
-            raise RuntimeError("Runtime 未接受新操作")
+            raise RuntimeNotAccepting("Runtime 未接受新操作")
 
     def _check_idle(self, session_id: str) -> None:
         """校验会话 ID，并拒绝操作已有所有者的会话。"""
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("Session ID 不能为空")
         if session_id in self._owners:
-            raise RuntimeError("Session 已有已接受的任务")
+            raise SessionBusy("Session 已有已接受的任务")
 
     def submit(self, session_id: str, question: str) -> str:
         """提交一轮导游问答，返回可用于查询或等待结果的任务 ID。"""
@@ -116,7 +132,7 @@ class RuntimeManager:
         if session_id in self._sessions:
             self._sessions[session_id].session.require_usable()
         if len(self._tasks) - len(self._completed) >= self._max_pending:
-            raise RuntimeError("任务接收容量已满")
+            raise TaskCapacityExceeded("任务接收容量已满")
         key = uuid4().hex
         record = TaskRecord(key, session_id, kind, question, self._loop.create_future(), TaskEventBuffer(key))
         self._owners[session_id] = key
@@ -192,9 +208,15 @@ class RuntimeManager:
         if self._owners.get(session_id) == owner:
             del self._owners[session_id]
 
+    def _task_record(self, task_id: str) -> TaskRecord:
+        try:
+            return self._tasks[task_id]
+        except KeyError:
+            raise TaskNotFound(task_id) from None
+
     def cancel(self, task_id: str) -> bool:
         """请求取消已接受的前台任务。首次接受返回 True，正在取消或已结束时返回 False。"""
-        record = self._tasks[task_id]
+        record = self._task_record(task_id)
         if record.completion.done() or record.status == TaskStatus.CANCELLING:
             return False
         if not record.task.cancel():
@@ -205,21 +227,19 @@ class RuntimeManager:
 
     def get_task(self, task_id: str) -> dict:
         """按 ID 获取任务当前状态与结果的快照。ID 不存在时抛出 KeyError。"""
-        return self._tasks[task_id].snapshot()
+        return self._task_record(task_id).snapshot()
 
     def list_tasks(self) -> list[dict]:
         """返回当前仍登记的所有前台任务快照，包含未结束任务和保留的终态任务。"""
         return [record.snapshot() for record in self._tasks.values()]
 
-    async def events(self, task_id: str, *, after: int = 0) -> AsyncIterator[TaskEvent]:
+    def events(self, task_id: str, *, after: int = 0) -> AsyncIterator[TaskEvent]:
         """从指定游标重放并订阅事件。已经开始的订阅可以读取到任务回收之后。"""
-        record = self._tasks[task_id]
-        async for event in record.events.subscribe(after):
-            yield event
+        return self._task_record(task_id).events.subscribe(after)
 
     async def wait(self, task_id: str) -> dict:
         """等待结束回调发布最终快照。取消等待方时，业务 Task 和结果 Future 仍独立运行。"""
-        return dict(await asyncio.shield(self._tasks[task_id].completion))
+        return dict(await asyncio.shield(self._task_record(task_id).completion))
 
     @contextmanager
     def _manage(self, exclusive_id=None):

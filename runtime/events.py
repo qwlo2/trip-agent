@@ -21,6 +21,10 @@ class TaskEvent:
     data: dict[str, Any]
 
 
+class InvalidEventCursor(ValueError):
+    """事件游标超出当前可读取范围。"""
+
+
 class TaskEventBuffer:
     def __init__(self, task_id: str):
         self._task_id = task_id
@@ -49,10 +53,13 @@ class TaskEventBuffer:
             self._bytes -= removed
         self._ready.set()
 
-    async def subscribe(self, after: int) -> AsyncIterator[TaskEvent]:
+    def subscribe(self, after: int) -> AsyncIterator[TaskEvent]:
         """每个订阅者独立推进游标，被淘汰的连续区间通过 gap 告知。"""
         if type(after) is not int or not 0 <= after <= self._seq:
-            raise ValueError("after 必须是已发布范围内的非负整数")
+            raise InvalidEventCursor("after 必须是已发布范围内的非负整数")
+        return self._subscribe(after)
+
+    async def _subscribe(self, after: int) -> AsyncIterator[TaskEvent]:
         while True:
             first = self._events[0][0].seq if self._events else self._seq + 1
             if after < first - 1:
