@@ -353,6 +353,9 @@ MCP 查询失败时，工具返回错误结果给模型；工具发现失败时�
 
 `ask()` 发送一次请求，直接返回 SDK 原始 `ChatCompletion` 响应，不自动解析。
 前台 `GuideAgent.ask()` 使用 `ask_stream(..., on_delta=callback)`；压缩与后台记忆继续使用 `ask()`。
+此前用分片响应验证 OpenAI Python SDK 2.54.0 时，高层聚合器能拼接正文和 `reasoning_content`，
+但会重复拼接工具 ID 和函数名，也可能用后续块的 `None` 覆盖已有 Usage。因此使用 SDK 原生
+`AsyncStream` 解码 SSE 并管理响应资源，由 `ask_stream()` 按调用索引聚合完整消息。
 同步回调只接收新增正文。Client 在完整响应中保留推理内容和按序聚合的工具参数。
 Session 历史仅提交完整消息，临时 Delta 只进入任务事件缓冲。
 Agent 将 `response.choices[0].message.model_dump(exclude_none=True)`
@@ -374,5 +377,8 @@ AsyncTripClient 不执行工具、不维护对话历史、不自动重试。Agen
 `length` 表示输出被截断，
 Agent 应检查结束原因；无效的工具参数 JSON 会直接抛出解析异常。
 网络和 API 错误保留 SDK 原始异常，由调用方处理。
+前台任务失败时，查询、等待和终止事件共用 `TaskRecord.error` 的固定提示。Runtime 的 ERROR 日志记录任务 ID 和异常类型。DEBUG 日志包含原始异常和调用栈，仅供受信任的内部调试环境使用。
+
+接入 FastAPI 时，HTTP 层需将参数错误、任务或会话不存在、会话占用、Runtime 拒绝操作、会话管理失败及未知服务端异常映射为安全响应。不得向 HTTP 客户端返回任意异常的原文或 traceback。
 
 如已有 SDK `ChatCompletion` 对象，可直接调用 `AsyncTripClient.parse_response(response)`。

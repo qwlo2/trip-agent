@@ -1,6 +1,7 @@
 """单 Event Loop 的业务任务和会话所有权管理。"""
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import contextmanager
@@ -16,7 +17,7 @@ from runtime.blocking import blocking, wait_finished
 from runtime.events import TaskEvent, TaskEventBuffer
 from runtime.task import TaskKind, TaskRecord, TaskStatus
 from session import SessionIntegrityError
-from session_repository import LogCleanupError, SessionRepository
+from session_repository import LogCleanupError, SessionNotFound, SessionRepository
 from tool_executor import ToolExecutor
 
 
@@ -168,7 +169,15 @@ class RuntimeManager:
                 record.status = TaskStatus.COMPLETED
             else:
                 record.status = TaskStatus.FAILED
-                record.error = f"{type(error).__name__}: {error}"
+                logger = logging.getLogger(__name__)
+                logger.error("任务执行失败 task_id=%s exception=%s", record.task_id, type(error).__name__)
+                logger.debug("任务异常详情 task_id=%s", record.task_id, exc_info=error)
+                if isinstance(error, SessionIntegrityError):
+                    record.error = "会话状态异常，当前无法继续使用"
+                elif isinstance(error, SessionNotFound):
+                    record.error = "会话不存在"
+                else:
+                    record.error = "任务执行失败，请查看服务端日志"
         self._release(record.session_id, record.task_id)
         snapshot = record.snapshot()
         event_data = snapshot if record.result is None else {**snapshot, "result": asdict(record.result)}

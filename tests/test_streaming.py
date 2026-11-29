@@ -71,6 +71,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         result = await self.setup_stream("a", [
             chunk(dict(role="assistant", content="甲", reasoning_content="私",
                        tool_calls=[part(1, '{"n":', True), part(0, '{"n":', True)])),
+            chunk(dict(tool_calls=[dict(index=1, id="new-id", function=dict(name="new-name"))])),
             chunk(dict(content="乙", reasoning_content="密", tool_calls=[part(0, "0}", True), part(1, "1}")])),
             chunk({}, "tool_calls"), chunk(usage=usage),
         ], on_delta=seen.append, response_format={"type": "json_object"}, max_tokens=50)
@@ -80,7 +81,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((message["content"], message["reasoning_content"], seen), ("甲乙", "私密", ["甲", "乙"]))
         self.assertEqual(choice.finish_reason, "tool_calls")
         self.assertEqual([(c.id, c.name, c.arguments) for c in self.client.parse_response(result).tool_calls],
-                         [("id0", "f0", {"n": 0}), ("id1", "f1", {"n": 1})])
+                         [("id0", "f0", {"n": 0}), ("new-id", "new-name", {"n": 1})])
         self.assertEqual(result.usage.total_tokens, 10)
         self.assertTrue(self.bodies["a"].closed)
         self.assertEqual(self.requests, [dict(model="test", messages=[dict(role="user", content="a")], stream=True,

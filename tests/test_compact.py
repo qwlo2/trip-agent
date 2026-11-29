@@ -382,7 +382,7 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
                 events = self.session.history.turn_events(self.session.turn)
                 results = [event["message"] for event in events if event.get("message", {}).get("role") == "tool"]
                 self.assertEqual([result["tool_call_id"] for result in results], [call["id"] for call in calls])
-                self.assertIn(name, json.loads(results[0]["content"])["error"])
+                self.assertEqual("工具执行失败", json.loads(results[0]["content"])["error"])
                 self.assertIn("error", json.loads(results[1]["content"]))
                 self.assertEqual(events[-1]["reason"], "error")
                 self.assertFalse(any(event["type"] == "compaction/summary" for event in events))

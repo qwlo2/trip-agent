@@ -184,8 +184,10 @@ class GuideAgent:
                 except SessionIntegrityError:
                     raise
                 except Exception as exc:
-                    result = {"error": str(exc)}
-                    if name not in {"search_memory", "read_memory"} or not isinstance(exc, (ValueError, TypeError)):
+                    if name in {"search_memory", "read_memory"} and isinstance(exc, (ValueError, TypeError)):
+                        result = {"error": "记忆工具参数无效，请检查调用参数"}
+                    else:
+                        result = {"error": "工具执行失败"}
                         error = exc
             message = {"role": "tool", "tool_call_id": raw["id"],
                        "content": await blocking(json.dumps, result, ensure_ascii=False, default=asdict)}

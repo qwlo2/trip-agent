@@ -34,7 +34,7 @@ memmory
                 非流式：
                    http报文完整一次性传输
                 流式：
-                   body部分时server生成与传输同步传输，将其分为几个部分，采用SSE格式
+                   body部分时server生成与传输同进行，将其分为几个部分，采用SSE格式
                 
                 SSE：(event:自定义事件类型)
                  id: 1
@@ -45,7 +45,15 @@ memmory
                  event: llm_delta
                  data: {"content":"三日游"}
 
-        接下来会根据决策将整个链路整理一遍，再梳理是否冗余
+        接下来会根据决策将整个链路整理一遍，再梳理是否冗余：
+            流式接口：
+                将API换为流式传输，此时会生成与传输同进行，将其分为几个部分，采用SSE格式；对于分块的聚会工作，有2种方案，一种是由SDK（封装的库）进行内部聚合，此时采用的是openai的SDK，由于deepseek返回的LLM响应带有reasoning-conntext，库的工具调用聚合出错从，采用第二种方案自己封装聚合函数。
+            流式输出：（deque+event）
+                为每个taskeRcord增加事件缓冲区，缓冲区封装了deque+event，将task新增信息放入deque，然后通过event通知消费者将新增信息消费（消费者可以是多个，若不同页面打开同一个session）
+            ui展示：
+                采用保留json+原始delta，后续根据web的ui提取answer
+
+
 
 
     任务流转如下：

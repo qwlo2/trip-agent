@@ -351,7 +351,7 @@ class MemoryUsageTests(unittest.IsolatedAsyncioTestCase):
             completion("乘公交", "A"),
         ]
         self.assertEqual((await self.agent.ask("之前的偏好？")), "乘公交")
-        self.assertIn("error", json.loads(self.client.requests[1][0][-1]["content"]))
+        self.assertEqual(json.loads(self.client.requests[1][0][-1]["content"]), {"error": "记忆工具参数无效，请检查调用参数"})
         result = json.loads(self.client.requests[2][0][-1]["content"])
         self.assertEqual(result["results"][0]["session_id"], "A")
         self.assertEqual(self.usage()[0], 1)

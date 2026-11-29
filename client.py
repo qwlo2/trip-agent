@@ -186,12 +186,11 @@ class AsyncTripClient:
                         function = call["function"]
                         if part.type is not None:
                             call["type"] = part.type
-                        if part.id and call.get("id") != part.id:
-                            call["id"] = call.get("id", "") + part.id
+                        if part.id:
+                            call["id"] = part.id
                         if part.function is not None:
-                            name = part.function.name
-                            if name and function.get("name") != name:
-                                function["name"] = function.get("name", "") + name
+                            if part.function.name:
+                                function["name"] = part.function.name
                             if part.function.arguments is not None:
                                 function.setdefault("arguments", []).append(part.function.arguments)
                     finish = choice.finish_reason

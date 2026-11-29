@@ -61,6 +61,46 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def wait_task(self, key):
         return await asyncio.wait_for(self.runtime.wait(key), 5)
 
+    def assert_task_failure(self, snapshot, public_message, internal_detail):
+        self.assertEqual((snapshot["status"], snapshot["error"]), ("failed", public_message))
+        error = self.runtime._tasks[snapshot["task_id"]].task.exception()
+        self.assertIn(internal_detail, f"{type(error).__name__}: {error}")
+
+    async def test_tool_failure_public_snapshots_and_internal_logs(self):
+        rt = await self.setup_runtime()
+        secret = "fictional-private-tool-response-247"
+        failure = RuntimeError(secret)
+        self.client.ask_stream.return_value = response(None, calls=[tool_call("one", "lookup"),
+                                                                   tool_call("two", "unused")], finish="tool_calls")
+        with patch.object(ToolExecutor, "call_tool_async", side_effect=failure) as execute, \
+                self.assertLogs("runtime.manager", level="DEBUG") as logs:
+            key = rt.submit(self.a, "A")
+            result = await self.wait_task(key)
+        execute.assert_awaited_once_with("lookup", {})
+        self.assert_task_failure(result, "任务执行失败，请查看服务端日志", secret)
+        events = [event async for event in rt.events(key)]
+        self.assertEqual(events[-1].type, "task/end")
+        for snapshot in (rt.get_task(key), rt.list_tasks()[0], events[-1].data):
+            self.assertEqual(snapshot, result)
+        self.assertNotIn(secret, str(result))
+        self.assertNotIn(secret, str(events))
+        error_log, debug_log = logs.records
+        self.assertEqual(error_log.levelname, "ERROR")
+        self.assertIn(key, error_log.getMessage())
+        self.assertIn("RuntimeError", error_log.getMessage())
+        self.assertNotIn(secret, logs.output[0])
+        self.assertIsNone(error_log.exc_info)
+        self.assertEqual(debug_log.levelname, "DEBUG")
+        self.assertIs(debug_log.exc_info[1], failure)
+        self.assertIn("Traceback", logs.output[1])
+        self.assertIn(secret, logs.output[1])
+        history = self.events(self.a)
+        self.assertNotIn(secret, str(history))
+        tools = [e["message"] for e in history if e.get("message", {}).get("role") == "tool"]
+        self.assertEqual([(m["tool_call_id"], json.loads(m["content"])["error"]) for m in tools],
+                         [("one", "工具执行失败"), ("two", "同批工具调用失败，本调用已跳过")])
+        self.assertEqual(history[-1]["reason"], "error")
+
     def events(self, session_id):
         return [json.loads(line) for line in get_data_paths().event_log(session_id).read_text().splitlines()]
 
@@ -436,7 +476,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 injection = patch.object(obj, method, side_effect=fault)
             with injection:
                 result = await self.wait_task(rt.submit(sid, "A"))
-            self.assertIn("injected", result["error"])
+            self.assert_task_failure(result, "会话状态异常，当前无法继续使用", "injected")
             self.assertIsNotNone(session.failure_reason)
             self.assertNotIn("turn/end", [e["type"] for e in self.events(sid)])
             with self.assertRaises(SessionIntegrityError):
@@ -452,7 +492,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             None, calls=[tool_call("compact", "compact_context")], finish="tool_calls")
         with patch.object(session.context, "replace", side_effect=ValueError("replace fault")):
             result = await self.wait_task(rt.submit(self.a, "压缩" * 1000))
-        self.assertIn("replace fault", result["error"])
+        self.assert_task_failure(result, "会话状态异常，当前无法继续使用", "replace fault")
         self.assertEqual(self.events(self.a)[-1]["type"], "compaction/summary")
         with self.assertRaises(SessionIntegrityError):
             rt.submit(self.a, "retry")
@@ -477,7 +517,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         store.load("system")
         store.append([{"turn": 1, "type": "turn/start"}, {"turn": 1, "step": 1, "type": "step/start"}])
         result = await self.wait_task(rt.submit(self.b, "B"))
-        self.assertIn("未闭合", result["error"])
+        self.assert_task_failure(result, "会话状态异常，当前无法继续使用", "未闭合")
         with self.assertRaises(SessionIntegrityError):
             rt.submit(self.b, "重开")
 
@@ -486,7 +526,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for ids in (("",), ("A", "A")):
             self.client.ask_stream.return_value = response(None, calls=[tool_call(i) for i in ids], finish="tool_calls")
             result = await self.wait_task(rt.submit(self.a, "A"))
-            self.assertIn("ID", result["error"])
+            self.assert_task_failure(result, "任务执行失败，请查看服务端日志", "ID")
             self.assertFalse(any(e.get("message", {}).get("tool_calls") for e in self.events(self.a)))
         store = HistoryStore(get_data_paths().event_log(self.b))
         store.load("system")
@@ -494,7 +534,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "role": "assistant", "tool_calls": [tool_call("A"), tool_call("B")]}}])
         for key in ("A", "A"):
             store.append([{"turn": 1, "type": "message", "message": {"role": "tool", "tool_call_id": key}}])
-        self.assertIn("ID", (await self.wait_task(rt.submit_compact(self.b)))["error"])
+        self.assert_task_failure(await self.wait_task(rt.submit_compact(self.b)), "会话状态异常，当前无法继续使用", "ID")
 
     async def test_directory_creation_and_deletion_failures(self):
         rt = await self.setup_runtime()
@@ -547,7 +587,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 rt.submit(self.a, "重复")
             release.set()
-            self.assertIn("initialize", (await self.wait_task(key))["error"])
+            self.assert_task_failure(await self.wait_task(key), "任务执行失败，请查看服务端日志", "initialize")
             self.assertNotIn(self.a, rt._sessions)
             loads.assert_called_once_with(self.a, self.client)
         self.assertEqual((await self.wait_task(rt.submit_compact(self.a)))["status"], "completed")
@@ -682,7 +722,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.wait_task(rt.submit(self.a, "A"))
             self.assertEqual(result["status"], "failed")
             self.assertIsNone(result["answer"])
-            self.assertIn("watermark failed", result["error"])
+            self.assert_task_failure(result, "会话状态异常，当前无法继续使用", "watermark failed")
             usage.assert_not_called()
         events = self.events(self.a)
         self.assertEqual([e["reason"] for e in events if e["type"] == "turn/end"], ["completed"])
@@ -730,7 +770,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with closing(get_connection()) as holder, patch("session_repository.get_connection", immediate_connection):
             holder.execute("BEGIN IMMEDIATE")
             result = await self.wait_task(rt.submit_compact(self.a))
-            self.assertIn("locked", result["error"])
+            self.assert_task_failure(result, "任务执行失败，请查看服务端日志", "locked")
         path = get_data_paths().event_log(self.a)
         stamp = int(path.stat().st_mtime) + 5
         os.utime(path, (stamp, stamp))
@@ -747,19 +787,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with path.open("ab") as target:
             target.write(b'{"seq":')
         with patch("history.os.fsync", side_effect=OSError("repair")):
-            self.assertIn("repair", (await self.wait_task(rt.submit_compact(self.a)))["error"])
+            self.assert_task_failure(await self.wait_task(rt.submit_compact(self.a)), "会话状态异常，当前无法继续使用", "repair")
         with self.assertRaises(SessionIntegrityError):
             rt.submit_compact(self.a)
         self.assertTrue(await rt.archive_session(self.a))
         self.assertTrue(await rt.delete_session(self.a))
-        self.assertIn("SessionNotFound", (await self.wait_task(rt.submit_compact(self.a)))["error"])
+        self.assert_task_failure(await self.wait_task(rt.submit_compact(self.a)), "会话不存在", "SessionNotFound")
 
     async def test_failed_session_survives_rollback_but_confirmed_delete_retires_writer(self):
         rt = await self.setup_runtime()
         await self.wait_task(rt.submit_compact(self.a))
         old = rt._sessions[self.a].session
         with patch.object(old.context, "append", side_effect=ValueError("projection")):
-            self.assertIn("projection", (await self.wait_task(rt.submit(self.a, "A")))["error"])
+            self.assert_task_failure(await self.wait_task(rt.submit(self.a, "A")), "会话状态异常，当前无法继续使用", "projection")
         self.assertTrue(await rt.archive_session(self.a))
         with closing(get_connection()) as conn, conn:
             conn.execute("CREATE TRIGGER deny BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'deny'); END")
@@ -773,7 +813,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await rt.delete_session(self.a)
         with self.assertRaisesRegex(SessionIntegrityError, "目录已删除"):
             old.commit_event({"type": "turn/start", "turn": 2})
-        self.assertIn("SessionNotFound", (await self.wait_task(rt.submit_compact(self.a)))["error"])
+        self.assert_task_failure(await self.wait_task(rt.submit_compact(self.a)), "会话不存在", "SessionNotFound")
 
     async def test_cancel_at_compact_commit_distinguishes_task_from_tool(self):
         rt = await self.setup_runtime(max_concurrent_tasks=1)
@@ -856,7 +896,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             store = HistoryStore(get_data_paths().event_log(sid))
             store.load("导游")
             store.append(events)
-            self.assertIn("completed", (await self.wait_task(rt.submit_compact(sid)))["error"])
+            self.assert_task_failure(await self.wait_task(rt.submit_compact(sid)), "会话状态异常，当前无法继续使用", "completed")
             with self.assertRaises(SessionIntegrityError):
                 rt.submit(sid, "Q")
 
@@ -885,7 +925,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         rt = await self.setup_runtime()
         with patch.object(Session, "_replay", side_effect=ValueError("implementation fault")):
             failed = await self.wait_task(rt.submit_compact(self.a))
-        self.assertIn("ValueError: implementation fault", failed["error"])
+        self.assert_task_failure(failed, "任务执行失败，请查看服务端日志", "ValueError: implementation fault")
         self.assertEqual((await self.wait_task(rt.submit(self.a, "A")))["status"], "completed")
 
     async def test_cancel_during_shutdown_waits_for_failed_cleanup(self):
@@ -918,7 +958,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             result = await self.wait_task(key)
             self.assertEqual(result["status"], "failed")
-            self.assertIn("cleanup write failed", result["error"])
+            self.assert_task_failure(result, "会话状态异常，当前无法继续使用", "cleanup write failed")
             with self.assertRaises(SessionIntegrityError):
                 session.require_usable()
             await asyncio.wait_for(shutdown, 4)
