@@ -8,6 +8,7 @@ import unittest
 from contextlib import AsyncExitStack, asynccontextmanager
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
+from urllib.parse import quote
 
 from fastapi import FastAPI
 import httpx
@@ -131,13 +132,31 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                                 ({"Origin": "http://localhost:8000"}, 200), ({"Origin": "null"}, 403),
                                 ({"Origin": "http://external.test"}, 403), ({"Origin": "http://localhost"}, 403)]:
             self.assertEqual((await self.http.get("/health", headers=headers)).status_code, status)
+        for blank in ("", " ", "\t", "\n", "\u001c", "\u001d", "\u001e", "\u001f"):
+            requests = [("POST", "/sessions", {"json": {"name": blank}}),
+                        ("POST", "/sessions/a/tasks", {"json": {"question": blank}})]
+            if blank:
+                segment = quote(blank, safe="")
+                requests.extend([("GET", f"/tasks/{segment}", {}), ("POST", f"/sessions/{segment}/open", {})])
+            for method, url, kwargs in requests:
+                with self.subTest(blank=repr(blank), url=url):
+                    result = await self.http.request(method, url, **kwargs)
+                    self.assertEqual((result.status_code, result.json()), (422, {"detail": "请求参数无效"}))
+
+        name, question = "  Hangzhou  ", "  杭州三日游  "
+        with patch.object(self.rt, "create_session", wraps=self.rt.create_session) as create:
+            sid = await self.create(name)
+            create.assert_awaited_once_with(name)
+        with patch.object(self.rt, "submit", wraps=self.rt.submit) as submit:
+            result = await self.http.post(f"/sessions/{sid}/tasks", json={"question": question})
+            self.assertEqual(result.status_code, 202)
+            submit.assert_called_once_with(sid, question)
+
         secret = "fictional-secret-detail"
         for method, url, kwargs in [
-            ("POST", "/sessions", {"json": {"name": "  "}}),
             ("POST", "/sessions", {"json": {"name": {"key": secret}}}),
-            ("POST", "/sessions/a/tasks", {"json": {"question": " "}}),
             ("PATCH", "/sessions/a", {"json": {"archived": "true"}}),
-            ("GET", "/tasks/%20", {}), ("GET", "/sessions?limit=101", {}), ("GET", "/sessions?offset=-1", {}),
+            ("GET", "/sessions?limit=101", {}), ("GET", "/sessions?offset=-1", {}),
         ]:
             result = await self.http.request(method, url, **kwargs)
             self.assertEqual((result.status_code, result.json()), (422, {"detail": "请求参数无效"}))

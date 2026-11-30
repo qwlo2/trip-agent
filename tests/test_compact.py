@@ -14,8 +14,8 @@ from client import AsyncTripClient
 from compact import Compact
 from context_builder import ContextBuilder, SurfaceNode
 from history import HistoryStore
-from main import load_compact_settings
 from session import Session, SessionIntegrityError
+from settings_loader import load_compact_settings
 from tool_executor import ToolExecutor
 
 

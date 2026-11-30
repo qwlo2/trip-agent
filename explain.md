@@ -53,7 +53,11 @@ memmory
             ui展示：
                 采用保留json+原始delta，后续根据web的ui提取answer
 
-
+        接入FastAPI：
+          （这里将服务器进行了拆分，分为三个部分，网络服务层，Web 应用层，实际业务
+               Uvicorn：监听fd，接受连接，解析报文
+               FastAPI：路由匹配、参数校验、业务接口
+               asyncio：实际业务处理 ）
 
 
     任务流转如下：

@@ -9,17 +9,17 @@ from typing import Annotated
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import AfterValidator, BaseModel, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agent import SYSTEM_PROMPT
-from main import load_compact_settings
 from runtime.blocking import blocking, wait_finished
 from runtime.events import InvalidEventCursor
 from runtime.manager import (RuntimeManager, RuntimeNotAccepting, RuntimeState, SessionBusy,
                              TaskCapacityExceeded, TaskNotFound)
 from session import SessionIntegrityError
 from session_repository import LogCleanupError, SESSION_PAGE_SIZE, SessionNotFound, SessionRepository
+from settings_loader import load_compact_settings
 
 
 @asynccontextmanager
@@ -36,7 +36,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="trip-agent", lifespan=lifespan)
-NonBlank = Annotated[str, Field(pattern=r"\S")]
+
+
+def non_blank(value: str) -> str:
+    """拒绝空白字符串，保留有效输入的原文。"""
+    if not value.strip():
+        raise ValueError("参数不能为空")
+    return value
+
+
+NonBlank = Annotated[str, AfterValidator(non_blank)]
 
 
 class CreateSessionRequest(BaseModel):
