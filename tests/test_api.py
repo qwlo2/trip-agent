@@ -257,6 +257,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gap, (start[0] - 1, "stream/gap", {"missing_from": 1, "missing_to": start[0] - 1}))
         self.assertEqual(start[2]["delta"], "甲\n乙")
         self.assertEqual([e[2]["answer"] for e in events if e[1] == "task/end"], ["答案"])
+        self.assertEqual((end[2]["question"], end[2]["turn"]), ("杭州", 1))
+        self.assertEqual((await self.http.get(f"/tasks/{key}")).json(), end[2])
+        self.assertEqual((await self.http.get("/tasks")).json(), [end[2]])
         replay = await self.http.get(url + "?after=invalid", headers={"Last-Event-ID": str(end[0] - 1)})
         self.assertEqual(frames(replay.text), [end])
         self.assertEqual((await self.http.get(url, params={"after": end[0]})).status_code, 204)
@@ -267,6 +270,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         compact_id = compact.json()["task_id"]
         await asyncio.wait_for(self.rt.wait(compact_id), 5)
         task = (await self.http.get(f"/tasks/{compact_id}")).json()
+        self.assertEqual((task["question"], task["turn"]), (None, None))
         self.assertEqual(task["result"]["status"], "skipped")
         self.assertEqual((await self.http.get("/tasks")).json(), [task])
         for method, path in [("GET", url), ("GET", f"/tasks/{key}"), ("POST", f"/tasks/{key}/cancel")]:
@@ -274,6 +278,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         missing = await self.submit("does-not-exist")
         await asyncio.wait_for(self.rt.wait(missing), 5)
         end = frames((await self.http.get(f"/tasks/{missing}/events")).text)[-1][2]
+        self.assertEqual((end["question"], end["turn"]), ("杭州", None))
         self.assertEqual((end["status"], end["error"]), ("failed", "会话不存在"))
 
     async def test_failed_task_sse_uses_safe_snapshot(self):
@@ -283,6 +288,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.http.get(f"/tasks/{key}/events")
         self.assertNotIn("fictional-private-response", response.text)
         _, kind, snapshot = frames(response.text)[-1]
+        self.assertEqual((snapshot["question"], snapshot["turn"]), ("杭州", 1))
         self.assertEqual((kind, snapshot["status"], snapshot["error"]),
                          ("task/end", "failed", "任务执行失败，请查看服务端日志"))
 

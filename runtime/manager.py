@@ -64,6 +64,9 @@ class RuntimeManager:
         self._sessions: dict[str, GuideAgent] = {}
         # 只有不能构造 Session 的加载故障才在这里保存，已发布会话使用 Session.failure_reason。
         self._load_failures: dict[str, str] = {}
+        """owners{session-id:key},
+           key时uuid4()生成的唯一值,用来控制session的唯一并发
+            tasks{key:task}"""
         self._owners: dict[str, str] = {}
         self._tasks: dict[str, TaskRecord] = {}
         self._completed = deque()
@@ -172,6 +175,7 @@ class RuntimeManager:
             record.events.publish("task/running", {"status": record.status.value})
             agent = await self._get_or_open(record.session_id)
             if record.kind == TaskKind.TURN:
+                record.turn = agent.session.turn + 1
                 record.answer = await agent.ask(record.question, emit=record.events.publish)
             else:
                 record.result = await agent.session.compact_now(standalone=True)

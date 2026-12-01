@@ -206,6 +206,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             events = [event async for event in rt.events(key)]
             self.assertEqual([e.type for e in events], ["task/queued", "task/running", "step/start", "llm/start",
                                                        "llm/content_delta", "llm/end", "step/end", "task/end"])
+            self.assertEqual(events[-1].data, await rt.wait(key))
+            self.assertEqual((events[-1].data["question"], events[-1].data["turn"]), (answer, 1))
+            self.assertEqual(self.events(sid)[-1]["turn"], events[-1].data["turn"])
             self.assertEqual(events[4].data["delta"], answer)
             self.assertFalse(any(e["type"].startswith("llm/") for e in self.events(sid)))
             self.assertEqual(json.loads(self.events(sid)[-3]["message"]["content"])["answer"], answer)
@@ -382,15 +385,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.client.ask_stream.side_effect = ask
         a = rt.submit(self.a, "A")
         await asyncio.wait_for(entered.wait(), 5)
-        b = rt.submit_compact(self.b)
+        b = rt.submit(self.b, "  原始问题  ")
+        queued = rt.get_task(b)
+        self.assertEqual((queued["status"], queued["question"], queued["turn"]), ("queued", "  原始问题  ", None))
+        self.assertIn(queued, rt.list_tasks())
         await asyncio.sleep(0)
         self.assertTrue(rt.cancel(b))
         self.assertEqual((await self.wait_task(b))["status"], "cancelled")
+        self.assertIsNone(rt.get_task(b)["turn"])
         self.assertTrue(rt._tasks[b].task.cancelled())
         self.assertEqual(len(self.events(self.b)), 1)
         retry = rt.submit_compact(self.b)
         self.assertTrue(rt.cancel(a))
         self.assertEqual((await self.wait_task(a))["status"], "cancelled")
+        self.assertEqual(rt.get_task(a)["turn"], 1)
         self.assertTrue(rt._tasks[a].task.cancelled())
         self.assertEqual(self.events(self.a)[-1]["reason"], "cancelled")
         with closing(get_connection()) as conn:
@@ -655,14 +663,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ToolExecutor, "initialize", initialize), patch.object(
             self.directory, "load", wraps=self.directory.load,
         ) as loads:
-            key = rt.submit_compact(self.a)
+            key = rt.submit(self.a, "初始化中")
             await asyncio.wait_for(entered.wait(), 4)
             self.assertNotIn(self.a, rt._sessions)
+            loading = rt.get_task(key)
+            self.assertEqual((loading["status"], loading["turn"]), ("running", None))
             with self.assertRaises(RuntimeError):
                 rt.submit(self.a, "重复")
             release.set()
             self.assert_task_failure(await self.wait_task(key), "任务执行失败，请查看服务端日志", "initialize")
             self.assertNotIn(self.a, rt._sessions)
+            self.assertIsNone(rt.get_task(key)["turn"])
             loads.assert_called_once_with(self.a, self.client)
         self.assertEqual((await self.wait_task(rt.submit_compact(self.a)))["status"], "completed")
 
@@ -1066,6 +1077,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_cancel_during_usage_preserves_answer(self):
         rt = await self.setup_runtime()
+        previous = await self.wait_task(rt.submit(self.a, "第一轮"))
+        self.assertEqual(previous["turn"], 1)
         self.client.ask_stream.return_value = completion("已保存", "source")
         entered, release = threading.Event(), self.gate(True)
         def usage(ids):
@@ -1074,6 +1087,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(Phase2Store, "record_usage", side_effect=usage) as record:
             key = rt.submit(self.a, "A")
             self.assertTrue(await asyncio.to_thread(entered.wait, 4))
+            active = rt.get_task(key)
+            self.assertEqual((active["status"], active["question"], active["turn"]), ("running", "A", 2))
+            history = await rt.read_messages(self.a)
+            self.assertEqual(history["turns"][-1], {"turn": active["turn"], "status": "completed",
+                                                   "user": active["question"], "assistant": "已保存"})
             self.assertTrue(rt.cancel(key))
             self.assertEqual(rt.get_task(key)["status"], "cancelling")
             release.set()
