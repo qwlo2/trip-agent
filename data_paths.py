@@ -38,24 +38,19 @@ class DataPaths:
         return self._without_redirects(self.session_dir(session_id) / "events.jsonl")
 
     def resolve_event_log(self, session_id: str, log_path: str | Path) -> Path:
-        """以数据根目录解析数据库路径，兼容同一会话的旧版平铺日志。"""
+        """解析数据库记录的路径，确保日志位于指定会话目录内。"""
         directory = self.session_dir(session_id)
         stored = Path(log_path)
         path = self.root / stored
         if ".." in stored.parts or "\\" in str(log_path):
             raise ValueError("事件日志路径包含非法路径片段")
-        legacy = self.sessions / f"{session_id}.jsonl"
-        if path != legacy and (path == directory or not path.is_relative_to(directory)):
+        if path == directory or not path.is_relative_to(directory):
             raise ValueError("事件日志路径不属于指定会话")
         return self._without_redirects(path)
 
     def default_event_log(self) -> Path:
-        """保留独立问答入口的默认会话，并兼容原有单文件历史。"""
-        path = self.event_log("default")
-        if path.exists():
-            return path
-        legacy = self._without_redirects(self.root / "history.jsonl")
-        return legacy if legacy.is_file() else path
+        """返回独立问答入口的默认会话日志路径。"""
+        return self.event_log("default")
 
     @property
     def rollout_summaries(self) -> Path:

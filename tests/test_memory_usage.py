@@ -136,8 +136,8 @@ class MemoryUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.client.requests), 2)
         self.assertEqual(self.client.requests[0][0][0], self.client.requests[1][0][0])
 
-    async def test_legacy_session_replays_and_continues_without_terminal_tool(self):
-        legacy = [
+    async def test_structured_session_replays_and_continues_without_terminal_tool(self):
+        messages_before = [
             {"role": "user", "content": "旧问题"},
             {"role": "assistant", "tool_calls": [tool_call("lookup", "search_memory", query="杭州")]},
             {"role": "tool", "tool_call_id": "lookup", "content": '{"results":[]}'},
@@ -147,8 +147,14 @@ class MemoryUsageTests(unittest.IsolatedAsyncioTestCase):
             {"role": "tool", "tool_call_id": "old", "content": '{"accepted":true}'},
             {"role": "assistant", "content": "旧答案"},
         ]
-        for m in legacy:
-            self.session.commit_event({"type": "message", "turn": 1, "message": m})
+        commit = self.session.commit_event
+        commit({"type": "turn/start", "turn": 1})
+        commit({"type": "message", "turn": 1, "message": messages_before[0]})
+        for step, batch in enumerate((messages_before[1:3], messages_before[3:5], messages_before[5:]), start=1):
+            commit({"type": "step/start", "turn": 1, "step": step})
+            for message in batch:
+                commit({"type": "message", "turn": 1, "step": step, "message": message})
+            commit({"type": "step/end", "turn": 1, "step": step})
         self.session.commit_event({"type": "turn/end", "turn": 1, "reason": "completed"})
         original = self.session.history.path.read_bytes()
         reopened = self.manager.load(self.session.session_id, self.client)
@@ -160,11 +166,11 @@ class MemoryUsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await agent.ask("新问题")), "新答案")
             usage.assert_not_called()
         messages, tools, _ = self.client.requests[0]
-        self.assertEqual(messages[1:-1], legacy)
+        self.assertEqual(messages[1:-1], messages_before)
         self.assertNotIn("finish_answer", [t["function"]["name"] for t in tools])
         self.assertTrue(reopened.history.path.read_bytes().startswith(original))
         projected = reopened.context.build()
-        self.assertEqual(projected[len(legacy) + 2:], [reply.choices[0].message.model_dump(exclude_none=True)])
+        self.assertEqual(projected[len(messages_before) + 2:], [reply.choices[0].message.model_dump(exclude_none=True)])
         records = reopened.history.load("导游")
         self.assertEqual(records[-3]["message"], projected[-1])
         self.assertEqual(records[-3]["usage"], reply.usage.model_dump())

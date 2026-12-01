@@ -89,14 +89,16 @@ class DataPathsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             paths.resolve_event_log("s1", "sessions/s1/events.jsonl")
 
-    def test_legacy_standalone_history(self) -> None:
-        """默认问答继续读取旧日志，新目录使用标准事件日志路径。"""
+    def test_default_history_ignores_old_file(self) -> None:
+        """即使根目录中存在单文件日志，默认入口也使用会话目录。"""
         paths = get_data_paths()
         self.assertEqual(HistoryStore().path, paths.event_log("default"))
         paths.ensure_directories()
         legacy = HistoryStore(paths.root / "history.jsonl")
         legacy.load("旧系统提示")
-        self.assertEqual(HistoryStore().load("新系统提示")[0]["message"]["content"], "旧系统提示")
+        self.assertEqual(HistoryStore().path, paths.event_log("default"))
+        self.assertEqual(HistoryStore().load("新系统提示")[0]["message"]["content"], "新系统提示")
+        self.assertEqual(legacy.load("unused")[0]["message"]["content"], "旧系统提示")
 
     def test_sessions_and_memory_share_relocatable_state(self) -> None:
         """迁移测试副本后，会话日志和局部记忆仍从同一个状态库读取。"""
@@ -109,13 +111,18 @@ class DataPathsTests(unittest.TestCase):
         manager = SessionRepository("system", settings)
         session_id = manager.create("测试会话")
         session = manager.load(session_id, None)
-        session.commit_event({
-            "type": "message", "turn": 1, "message": {"role": "user", "content": "你好"},
-        })
-        # 创建真实的日志完成边界，再验证水位可以随数据目录迁移。
-        session.history.append([{"type": "message", "turn": 1, "message": {"role": "assistant", "content": "你好"}},
-                                {"type": "turn/end", "turn": 1, "reason": "completed"}])
-        self.assertTrue(Stage1Store().record_turn_end(session_id, 3, 100))
+        def append_turn(session, turn, content):
+            return session.history.append([
+                {"type": "turn/start", "turn": turn},
+                {"type": "message", "turn": turn, "message": {"role": "user", "content": content}},
+                {"type": "step/start", "turn": turn, "step": 1},
+                {"type": "message", "turn": turn, "step": 1, "message": {"role": "assistant", "content": content}},
+                {"type": "step/end", "turn": turn, "step": 1},
+                {"type": "turn/end", "turn": turn, "reason": "completed"},
+            ])
+
+        first = append_turn(session, 1, "你好")
+        self.assertTrue(Stage1Store().record_turn_end(session_id, first[-1]["seq"], 100))
         paths = get_data_paths()
         with closing(get_connection()) as conn, conn:
             conn.execute("UPDATE stage1_outputs SET rollout_summary = '旧摘要' WHERE session_id = ?", (session_id,))
@@ -129,18 +136,17 @@ class DataPathsTests(unittest.TestCase):
         os.environ["DSH_DATA_DIR"] = str(moved)
         get_data_paths.cache_clear()
         manager = SessionRepository("system", settings)
-        self.assertEqual(manager.load(session_id, None).history.get(1)["message"]["content"], "你好")
+        self.assertEqual(manager.load(session_id, None).history.get(first[1]["seq"])["message"]["content"], "你好")
         claim = Stage1Store().claim_stage1(scan_limit=10, max_age_days=1, min_idle_seconds=0, max_attempts=3)
-        self.assertEqual(EventReader.for_session(session_id, log_path=log_path).read(claim=claim)[-1].seq, 1)
+        self.assertEqual(EventReader.for_session(session_id, log_path=log_path).read(claim=claim)[-1].seq, first[1]["seq"])
         with closing(get_connection()) as conn:
             row = conn.execute(
                 "SELECT rollout_summary FROM stage1_outputs WHERE session_id = ?", (session_id,),
             ).fetchone()
         self.assertEqual(row["rollout_summary"], "旧摘要")
         session = manager.load(session_id, None)
-        session.history.append([{"type": "message", "turn": 2, "message": {"role": "assistant", "content": "继续"}},
-                                {"type": "turn/end", "turn": 2, "reason": "completed"}])
-        self.assertTrue(Stage1Store().record_turn_end(session_id, 5, 101))
+        second = append_turn(session, 2, "继续")
+        self.assertTrue(Stage1Store().record_turn_end(session_id, second[-1]["seq"], 101))
 
         paths = get_data_paths()
         legacy = paths.sessions / "legacy.jsonl"
@@ -150,8 +156,10 @@ class DataPathsTests(unittest.TestCase):
                 "INSERT INTO sessions (session_id, event_log_path, name, created_at) VALUES (?, ?, ?, ?)",
                 ("legacy", str(legacy), "旧会话", 100),
             )
-        self.assertEqual(manager.load("legacy", None).history.path, legacy)
-        self.assertEqual(EventReader.for_session("legacy", log_path=legacy).path, legacy)
+        with self.assertRaisesRegex(ValueError, "不属于指定会话"):
+            manager.load("legacy", None)
+        with self.assertRaisesRegex(ValueError, "不属于指定会话"):
+            EventReader.for_session("legacy", log_path=legacy)
         with closing(get_connection()) as conn, conn:
             conn.execute("UPDATE sessions SET event_log_path = ? WHERE session_id = 'legacy'", (str(paths.database),))
         with self.assertRaises(ValueError):

@@ -173,12 +173,11 @@ asyncio.run(run_trip())
 后台记忆任务立即扫描，串行执行 Phase 1、Phase 2，每轮结束后默认等待 120 秒。Phase 1 默认选择空闲至少 1800 秒的会话。
 运行期间通过 Runtime 的创建、选择、分页、归档和删除接口访问目录。删除先提交 SQLite，再清理日志。
 命令行从 `sessions` 表列出已登记的会话。
-此前由独立问答入口生成、尚未登记的 `sessions/default/events.jsonl` 或 `history.jsonl`
-仍可通过 `HistoryStore()` 读取，启动时不会自动导入。
+独立问答入口的 `HistoryStore()` 默认读取 `sessions/default/events.jsonl`，启动时不会自动登记该会话。
 
-旧版 `sessions/<session_id>.jsonl` 可原地打开，数据库中的旧绝对路径只要仍指向当前数据根目录
-内该会话的日志，也可继续读取。移动数据目录前，应先备份 SQLite，将旧绝对路径改为相对路径，
-然后复制整个数据根目录并更新 `DSH_DATA_DIR`。新会话的记录已经是相对路径。
+会话日志路径必须位于 `sessions/<session_id>/` 内。新会话在 SQLite 中记录相对路径。
+若数据库中保存了绝对路径，移动数据目录前应备份 SQLite 并将其改为相对路径，
+再复制整个数据根目录并更新 `DSH_DATA_DIR`。
 如果旧安装还留有 `memory.db`，应停用写入后，使用 SQLite 备份将旧库复制到新的
 `state.db` 位置。若两个库都已有记录，先核对并合并数据，保留两份原文件。
 路径初始化不会移动或覆盖数据。

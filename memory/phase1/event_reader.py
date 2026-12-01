@@ -48,7 +48,7 @@ class EventReader:
         log_path: str | Path | None = None,
         config: dict[str, Any] | None = None,
     ) -> "EventReader":
-        """读取指定会话，可传入数据库记录的路径以兼容旧日志。"""
+        """读取指定会话，可传入数据库记录的会话日志路径。"""
         paths = get_data_paths()
         path = paths.event_log(session_id) if log_path is None else paths.resolve_event_log(session_id, log_path)
         return cls(path, config)

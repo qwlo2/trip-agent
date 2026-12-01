@@ -530,10 +530,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(e.get("message", {}).get("tool_calls") for e in self.events(self.a)))
         store = HistoryStore(get_data_paths().event_log(self.b))
         store.load("system")
-        store.append([{"turn": 1, "type": "message", "message": {
-            "role": "assistant", "tool_calls": [tool_call("A"), tool_call("B")]}}])
+        store.append([{"turn": 1, "type": "turn/start"}, {"turn": 1, "step": 1, "type": "step/start"},
+                      {"turn": 1, "step": 1, "type": "message", "message": {
+                          "role": "assistant", "tool_calls": [tool_call("A"), tool_call("B")]}}])
         for key in ("A", "A"):
-            store.append([{"turn": 1, "type": "message", "message": {"role": "tool", "tool_call_id": key}}])
+            store.append([{"turn": 1, "step": 1, "type": "message", "message": {"role": "tool", "tool_call_id": key}}])
         self.assert_task_failure(await self.wait_task(rt.submit_compact(self.b)), "会话状态异常，当前无法继续使用", "ID")
 
     async def test_directory_creation_and_deletion_failures(self):

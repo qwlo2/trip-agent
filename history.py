@@ -158,16 +158,14 @@ def track_message(message: dict[str, Any], pending: set[str]) -> None:
         raise ValueError("无效的消息角色")
 
 
-def validate_history(events: list[dict[str, Any]]) -> None:
-    """验证生命周期和原始工具配对，兼容早期仅记录消息的历史前缀。"""
+def track_message(events: list[dict[str, Any]]) -> None:
+    """验证结构化历史的 Turn、Step 生命周期和工具调用配对。"""
     first = events[0]
     if (first["type"] != "message" or first["turn"] != 0 or first["message"]["role"] != "system"
             or not isinstance(first["message"].get("content"), str)):
         raise ValueError("缺少有效的 seq=0 系统消息")
     turn = step = None
     previous_turn = previous_step = 0
-    structured = False
-    legacy_turn = None
     pending = set()
     last_role = None
     for event in events[1:]:
@@ -179,7 +177,6 @@ def validate_history(events: list[dict[str, Any]]) -> None:
         if kind == "turn/start":
             if turn is not None or pending or number <= previous_turn:
                 raise ValueError("非法 turn/start")
-            structured = True
             has_input = False
             answer_step = None
             last_role = None
@@ -194,38 +191,33 @@ def validate_history(events: list[dict[str, Any]]) -> None:
                 raise ValueError("非法 step/end")
             step = None
         elif kind == "turn/end":
-            if (turn is None and (structured or legacy_turn != number)) or step is not None or pending:
+            if turn is None or step is not None or pending:
                 raise ValueError("非法 turn/end")
             reason = TurnEndReason(event["reason"])
             if reason == TurnEndReason.COMPLETED:
-                if last_role != "assistant" or (structured and (not has_input or answer_step != previous_step)):
+                if last_role != "assistant" or not has_input or answer_step != previous_step:
                     raise ValueError("completed Turn 缺少用户输入或已结束的回答步骤")
-            turn = legacy_turn = None
+            turn = None
         elif kind == "message":
             usage = event.get("usage")
             if usage is not None and (not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int):
                 raise ValueError("消息 usage 缺少有效的 total_tokens")
             if event["message"]["role"] == "system":
                 raise ValueError("重复系统消息")
-            if structured and (turn is None or event.get("step") != step):
+            if turn is None or event.get("step") != step:
                 raise ValueError("消息不属于当前 Turn/Step")
-            if not structured:
-                if number < previous_turn or (pending and number != legacy_turn):
-                    raise ValueError("旧会话 Turn 顺序错误")
-                previous_turn = legacy_turn = number
             last_role = event["message"]["role"]
-            if structured:
-                if last_role == "user" and step is None and not previous_step:
-                    content = event["message"].get("content")
-                    has_input = isinstance(content, str) and bool(content.strip())
-                elif last_role == "assistant":
-                    content = event["message"].get("content")
-                    answer_step = step if isinstance(content, str) and content.strip() else None
+            if last_role == "user" and step is None and not previous_step:
+                content = event["message"].get("content")
+                has_input = isinstance(content, str) and bool(content.strip())
+            elif last_role == "assistant":
+                content = event["message"].get("content")
+                answer_step = step if isinstance(content, str) and content.strip() else None
             track_message(event["message"], pending)
         elif kind == "compaction/summary":
             if number != previous_turn:
                 raise ValueError("摘要不属于当前会话轮次")
-        elif kind not in {"tool/call", "tool/result"}:
+        else:
             raise ValueError(f"未知历史事件：{kind}")
     if turn is not None or step is not None or pending:
         raise ValueError("历史存在未闭合 Turn、Step 或工具调用")

@@ -25,10 +25,7 @@ memmory
     由semaphore控制并发数量（不同于条件变量会自动释放锁，这里不会自动增加值，由于是单线程不用加锁）
     也就是相当于有2个任务队列，epoll的就绪队列，循环处理task的时候，会不断获取semaphore，
     当不足时加入semaphore的等待队列，而获取的task会并发处理，当挂起时会直接放入epoll的等待队列
-     因此epoll会不断接受新fd并加入semaphore的等待队列，同时获取value的task会在epoll中进行处理，当
-     完成就释放value
-
-    新增了RuntimeManager,SessionManager管理会话的职责删去，只负责持久化
+     因此epoll会不断接受新fd并加入semaphore的等待队列，同时获取value的task会在epoll中进行处理，当完成就释放value
 
     LLM的流式输出：（展示思维链的同时将正文分批次传出）
                 非流式：
@@ -53,17 +50,23 @@ memmory
             ui展示：
                 采用保留json+原始delta，后续根据web的ui提取answer
 
-        接入FastAPI：
+    接入FastAPI：
           （这里将服务器进行了拆分，分为三个部分，网络服务层，Web 应用层，实际业务
                Uvicorn：监听fd，接受连接，解析报文
                FastAPI：路由匹配、参数校验、业务接口
                asyncio：实际业务处理 ）
+
+               三个处于同一loop，Uvicoen在完成解析后，会创建任务，由FastApi完成路由匹配，然后根据路由，调用业务函数
 
 
     任务流转如下：
         listenfd接受fd，然后通过RuntimeManager获取session
         （它维持有session-id->GuideAgent ，每个GuideAgent的ageng可以改变，有独立的tool，后续可以做成多agent，同时也封装了task，多个task可以对应同一个session，但是独占写session）
         随后获取semaphore，也就是要么进行并发，完成后返回，否则进入epoll的等待队列；要么进入semaphore的等待队列，循环往复
+
+    项目围绕五条主线：
+        上下文构建，记忆提取，信息检索，任务取消，故障恢复
+
         上下文构建：
                   通过重放event-log以及替换摘要，获取完整上下文，之后将新对话加入
                   随后将全局记忆注入，当超过限制时，只截取开头和结尾 ，并不强制要求检索记忆
@@ -89,6 +92,16 @@ memmory
                     2、phase2在新旧记忆交接时，session读取哪个记忆，以及git失败后的处理，对记忆更改加锁
                        在git失败后恢复旧记忆
                     3、全局记忆最终一致性，对于删除的session/不计入全局记忆的sesssion，在下一轮提取中解决
+
+        信息检索：
+            对于记忆采用采用Agentic检索，将记忆检索作为工具提供给LLM，LLM决定是否检索
+            其他信息（文件，图片视频）后续加入RAG技术
+
+        任务取消：
+
+        故障恢复：
+        
+        
         
         
 

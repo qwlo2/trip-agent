@@ -99,8 +99,20 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
 
     def populate(self):
         """生成超过默认阈值、但可安全缩减的上下文。"""
-        for role in ("user", "assistant", "user", "assistant"):
-            self.add({"role": role, "content": "x" * 600})
+        self.complete_turn("x" * 600)
+        self.complete_turn("x" * 600)
+
+    def complete_turn(self, content):
+        turn = self.session.turn + 1
+        for event in [
+            {"type": "turn/start"},
+            {"type": "message", "message": {"role": "user", "content": content}},
+            {"type": "step/start", "step": 1},
+            {"type": "message", "step": 1, "message": {"role": "assistant", "content": content}},
+            {"type": "step/end", "step": 1},
+            {"type": "turn/end", "reason": "completed"},
+        ]:
+            self.session.commit_event({"turn": turn, **event})
 
     def reopen(self):
         """仅依赖日志重建新的会话，不复用任何投影或缓存。"""
@@ -130,6 +142,23 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
             load_compact_settings({})
         with self.assertRaisesRegex(ValueError, "COMPACT_THRESHOLD_RATIO"):
             load_compact_settings({**settings, "COMPACT_THRESHOLD_RATIO": ""})
+
+    def test_replay_rejects_unstructured_history(self):
+        message = {"type": "message", "turn": 1, "message": {"role": "user", "content": "早期消息"}}
+        for events, error in [
+            ([message], "消息不属于当前 Turn/Step"),
+            ([{"type": "turn/end", "turn": 1, "reason": "error"}], "非法 turn/end"),
+            ([message, {"type": "turn/start", "turn": 2}, {"type": "turn/end", "turn": 2, "reason": "error"}],
+             "消息不属于当前 Turn/Step"),
+            ([{"type": "tool/call", "turn": 1}], "未知历史事件"),
+            ([{"type": "tool/result", "turn": 1}], "未知历史事件"),
+        ]:
+            with self.subTest(events=events):
+                self.session.history.clear()
+                self.session.history.load("system")
+                self.session.history.append(events)
+                with self.assertRaisesRegex(SessionIntegrityError, error):
+                    self.reopen()
 
     async def test_below_threshold(self):
         """低压力请求不调用摘要模型，也不写日志。"""
@@ -174,7 +203,7 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         after = self.session.count_context_tokens()
         self.assertGreater(after, before + 600)
         self.session.tools_provider = None
-        self.session.commit_event({"type": "tool/call", "turn": 1, "payload": "x" * 10000})
+        self.session.commit_event({"type": "turn/start", "turn": 1, "payload": "x" * 10000})
         self.assertEqual(self.session.count_context_tokens(), before)
         self.assertEqual((await self.session.compact_if_needed()).reason, "below_threshold")
 
@@ -243,8 +272,7 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         """摘要可再压缩，来源 seq 非数值连续时仍按 Surface 顺序重放。"""
         self.populate()
         first = await self.session.compact_now()
-        for role in ("user", "assistant", "user"):
-            self.add({"role": role, "content": "y" * 600})
+        self.complete_turn("y" * 600)
         second = await self.session.compact_now()
         self.assertEqual(second.status, "compacted")
         source = self.session.history.get(second.summary_seq)["data"]["shadowedSeqs"]
@@ -257,9 +285,14 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
     async def test_append_during_summary_is_compatible(self):
         """摘要生成期间仅尾部追加消息，不改变目标范围时仍可提交。"""
         self.populate()
-        self.client.on_summary = lambda: self.add({"role": "user", "content": "new" * 1000})
+        turn = self.session.turn + 1
+        self.session.commit_event({"type": "turn/start", "turn": turn})
+        self.client.on_summary = lambda: self.session.commit_event({
+            "type": "message", "turn": turn, "message": {"role": "user", "content": "new" * 1000},
+        })
         result = await self.session.compact_now()
         self.assertEqual(result.status, "compacted")
+        self.session.commit_event({"type": "turn/end", "turn": turn, "reason": "cancelled"})
         self.assertEqual(self.session.context.nodes()[-1].message["content"], "new" * 1000)
         self.assertEqual(self.reopen().context.nodes(), self.session.context.nodes())
 
@@ -269,7 +302,8 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         result = await self.session.compact_now()
         good = self.path.read_text()
         records = [json.loads(line) for line in good.splitlines()]
-        for source in ([0, 1], [2, 1], [999]):
+        first, second = records[-1]["data"]["shadowedSeqs"][:2]
+        for source in ([0, first], [second, first], [999]):
             with self.subTest(source=source):
                 bad = deepcopy(records)
                 event = bad[-1]
@@ -302,7 +336,9 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
 
     def test_durability_failure_blocks_further_writes(self):
         """持久化失败后禁止用过期 seq 继续写入，重启以实际日志为准。"""
-        event = {"type": "message", "turn": 1, "message": {"role": "user", "content": "saved"}}
+        self.session.commit_event({"type": "turn/start", "turn": 1})
+        self.add({"role": "user", "content": "saved"})
+        event = {"type": "turn/end", "turn": 1, "reason": "cancelled"}
         with patch("history.os.fsync", side_effect=OSError("disk failure")):
             with self.assertRaisesRegex(SessionIntegrityError, "disk failure") as caught:
                 self.session.commit_event(event)
@@ -311,6 +347,7 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
             self.session.commit_event(event)
         restored = self.reopen()
         self.assertEqual(restored.context.nodes()[-1].message["content"], "saved")
+        self.assertEqual(restored.history.turn_events(1)[-1]["reason"], "cancelled")
 
     async def test_incomplete_commit_is_not_replayed(self):
         """写到一半的摘要末行保留备份但不成为有效提交。"""
