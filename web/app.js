@@ -8,7 +8,7 @@ const historyStatus = {cancelled: "已停止", error: "回答失败", max_steps:
 const storageKey = "trip-agent.lastSession";
 const state = {
     sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false,
-    sessionId: null, history: [], incomplete: null, task: null, source: null,
+    sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null,
     version: 0, loading: false, submitting: false, stopping: false,
     phase: "", error: "", retry: "", title: "新聊天"
 };
@@ -112,9 +112,13 @@ function controls() {
     $("reload").disabled = state.submitting || state.loading;
 }
 
-function render(scroll = "near") {
+function nearBottom(pane) {
+    return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+}
+
+function render(scroll = "near", task = state.task) {
     const pane = $("scroll");
-    const near = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+    const near = nearBottom(pane);
     const list = document.createDocumentFragment();
     for (const turn of state.history) {
         const user = element("div", "user", turn.user);
@@ -137,11 +141,17 @@ function render(scroll = "near") {
             list.append(element("div", "outcome", historyStatus[turn.status]));
         }
     }
-    const task = state.task;
     if (task?.kind === "turn" && !state.history.some(t => t.turn === task.turn)) {
         const temp = element("div", "user", task.question);
         temp.dataset.taskId = task.task_id;
         list.append(temp);
+        const text = task.answer ?? (state.preview?.turn === task.turn ? state.preview.text : "");
+        const reply = document.createElement("div");
+        reply.id = "streaming-answer";
+        reply.className = "answer";
+        reply.append(document.createTextNode(text));
+        reply.hidden = !text;
+        list.append(reply);
     }
     $("welcome").hidden = Boolean(state.history.length || task || state.incomplete !== null || state.loading || state.error);
     $("messages").replaceChildren(list);
@@ -155,8 +165,18 @@ function closeStream() {
     state.source = null;
 }
 
+function clearPreview() {
+    state.preview = null;
+    const reply = $("streaming-answer");
+    if (reply) {
+        reply.firstChild.data = "";
+        reply.hidden = true;
+    }
+}
+
 function resetView(id, title) {
     closeStream();
+    clearPreview();
     state.version++;
     Object.assign(state, {sessionId: id, title, history: [], incomplete: null, task: null,
         submitting: false, stopping: false, loading: Boolean(id), phase: "", error: "", retry: ""});
@@ -190,12 +210,13 @@ function phaseFor(task) {
 
 async function finish(v, snapshot) {
     closeStream();
+    clearPreview();
     state.task = null;
     state.loading = true;
     state.stopping = false;
     state.phase = snapshot ? (snapshot.error || statusText[snapshot.status]) : "正在读取历史";
     state.error = state.retry = "";
-    render();
+    render("near", snapshot?.status === "completed" ? snapshot : null);
     try {
         await loadHistory(v);
         if (v !== state.version) return;
@@ -232,20 +253,57 @@ async function confirmTask(v, id, subscribe) {
 
 function watch(v, id) {
     closeStream();
+    clearPreview();
+    let parser = null;
     const source = new EventSource(taskUrl(id) + "/events?after=0");
     state.source = source;
     const current = () => v === state.version && state.source === source && state.task?.task_id === id;
-    const phases = {"step/start": "正在处理", "llm/start": "正在生成回答", "llm/content_delta": "正在生成回答",
+    const phases = {"step/start": "正在处理", "llm/start": "正在生成回答",
         "llm/end": "正在处理", "tool/start": "正在调用工具", "tool/end": "正在处理", "step/end": "正在处理"};
     for (const type of ["task/queued", "task/running", "task/cancelling", ...Object.keys(phases), "stream/gap"]) {
-        source.addEventListener(type, () => {
-            if (!current() || state.task.status === "cancelling") return;
+        source.addEventListener(type, event => {
+            if (!current()) return;
+            if (type === "stream/gap") {
+                parser = null;
+                clearPreview();
+            }
+            if (state.task.status === "cancelling") return;
+            if (type === "step/start" || type === "llm/start") {
+                const {turn, step} = JSON.parse(event.data);
+                parser = null;
+                clearPreview();
+                if (state.task.kind === "turn" && state.task.turn === null) {
+                    state.task.turn = turn;
+                    if (state.history.some(t => t.turn === turn)) render();
+                }
+                if (type === "llm/start" && state.task.turn === turn && $("streaming-answer")) {
+                    parser = new AnswerStreamParser();
+                    state.preview = {turn, step, text: ""};
+                }
+            } else if (type === "llm/end") {
+                parser = null;
+                if (JSON.parse(event.data).finish_reason === "tool_calls") clearPreview();
+            }
             if (type === "task/cancelling") state.task.status = "cancelling";
             if (type === "task/running") state.task.status = "running";
             state.phase = phases[type] || phaseFor(state.task);
             controls();
         });
     }
+    source.addEventListener("llm/content_delta", event => {
+        if (!current() || !parser || state.task.status === "cancelling") return;
+        const {turn, step, delta} = JSON.parse(event.data);
+        if (turn !== state.preview.turn || step !== state.preview.step) return;
+        const text = parser.feed(delta);
+        if (!text) return;
+        state.preview.text += text;
+        const pane = $("scroll");
+        const near = nearBottom(pane);
+        const reply = $("streaming-answer");
+        reply.hidden = false;
+        reply.firstChild.appendData(text);
+        if (near) pane.scrollTop = pane.scrollHeight;
+    });
     source.addEventListener("task/end", event => {
         if (current()) finish(v, JSON.parse(event.data));
     });
@@ -293,6 +351,7 @@ async function refresh() {
     if (state.submitting || state.loading) return;
     const v = ++state.version;
     closeStream();
+    clearPreview();
     state.stopping = false;
     state.loading = true;
     state.error = state.phase = state.retry = "";
