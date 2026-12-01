@@ -107,7 +107,7 @@ function controls() {
         state.loading || state.submitting || state.retry === "load" || orphan;
     $("question").readOnly = state.submitting;
     $("stop").hidden = !task;
-    $("stop").disabled = !task || state.stopping || task.status === "cancelling";
+    $("stop").disabled = !task || state.loading || state.stopping || task.status === "cancelling";
     $("new-chat").disabled = state.submitting;
     $("reload").disabled = state.submitting || state.loading;
 }
@@ -293,6 +293,7 @@ async function refresh() {
     if (state.submitting || state.loading) return;
     const v = ++state.version;
     closeStream();
+    state.stopping = false;
     state.loading = true;
     state.error = state.phase = state.retry = "";
     controls();
@@ -432,5 +433,13 @@ $("menu").onclick = () => navigation(!document.body.classList.contains("nav-open
 $("shade").onclick = () => navigation(false);
 document.addEventListener("keydown", event => { if (event.key === "Escape") navigation(false); });
 window.addEventListener("pagehide", closeStream);
+window.addEventListener("pageshow", event => {
+    if (!event.persisted) return;
+    if (state.loading || state.submitting) {
+        window.location.reload();
+        return;
+    }
+    refresh();
+});
 
 refresh();
