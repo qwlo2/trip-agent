@@ -260,27 +260,25 @@ def project_turns(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for event in events[1:]:
         kind = event["type"]
         if kind == "turn/start":
-            question = last_step = final_message = answer_step = None
+            question = final_content = None
+            started = False
         elif kind == "step/start":
-            last_step = event["step"]
+            started = True
         elif kind == "message":
             message = event["message"]
-            if message["role"] == "user" and last_step is None and question is None:
+            role = message["role"]
+            if role == "user" and not started and question is None:
                 content = message.get("content")
                 if isinstance(content, str) and content.strip():
                     question = content
-            elif message["role"] == "assistant":
-                final_message = message
-                answer_step = event.get("step")
+            elif role == "assistant":
+                final_content = message.get("content")
         elif kind == "turn/end":
             status = event["reason"]
             answer = None
             if status == TurnEndReason.COMPLETED:
-                if (question is None or final_message is None or last_step is None or answer_step != last_step
-                        or final_message.get("tool_calls")):
-                    raise SessionIntegrityError("completed Turn 缺少用户问题或最终回答")
                 try:
-                    answer, _ = parse_final_answer(final_message.get("content"))
+                    answer, _ = parse_final_answer(final_content)
                 except ValueError as exc:
                     raise SessionIntegrityError("completed Turn 最终回答格式无效") from exc
             if question is not None:

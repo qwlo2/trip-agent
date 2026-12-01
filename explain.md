@@ -66,7 +66,7 @@ memmory
 
     ui界面聊天记录：
         从event-log中读取原始事件，复用history的读取逻辑和信息校验，然后将其转换为聊天记录（question和assaint-answer），并转换为ui界面需要的格式即可
-        （暂时全量读取，后面进行分页）
+        （暂时全量读取，后面进行分页，倾向去提供文件存储turn索引（turn-strt/end）获取question和assaint-answer，对于索引文件的缺失，通过最后turn-strt/end来到event-log，如果不是文件末尾，则向后扫描进行校验）
 
     项目围绕五条主线：
         上下文构建，记忆提取，信息检索，任务取消，故障恢复
