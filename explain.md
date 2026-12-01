@@ -64,6 +64,10 @@ memmory
         （它维持有session-id->GuideAgent ，每个GuideAgent的ageng可以改变，有独立的tool，后续可以做成多agent，同时也封装了task，多个task可以对应同一个session，但是独占写session）
         随后获取semaphore，也就是要么进行并发，完成后返回，否则进入epoll的等待队列；要么进入semaphore的等待队列，循环往复
 
+    ui界面聊天记录：
+        从event-log中读取原始事件，复用history的读取逻辑和信息校验，然后将其转换为聊天记录（question和assaint-answer），并转换为ui界面需要的格式即可
+        （暂时全量读取，后面进行分页）
+
     项目围绕五条主线：
         上下文构建，记忆提取，信息检索，任务取消，故障恢复
 

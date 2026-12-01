@@ -88,6 +88,7 @@ VS Code 的默认 Python 解释器已配置为 `.venv/bin/python`。若仍提示
 | GET | `/health` | Runtime 正在接收操作时返回 200，否则 503；此检查不访问上游服务 |
 | POST | `/sessions` | 传入 `name`，返回 201 和会话 ID |
 | GET | `/sessions?limit=25&offset=0` | 分页查询未归档会话，limit 最大 100 |
+| GET | `/sessions/{id}/messages` | 按 Turn 顺序读取完整聊天历史 |
 | POST | `/sessions/{id}/open` | 记录打开次数 |
 | PATCH | `/sessions/{id}` | 传入布尔值 `archived`，返回 `changed`；未变化或不存在均为 false |
 | DELETE | `/sessions/{id}` | 删除成功返回 204 |
@@ -107,6 +108,20 @@ curl -N "$base/tasks/$TID/events"
 curl -N -H 'Last-Event-ID: 10' "$base/tasks/$TID/events"
 curl -X POST "$base/tasks/$TID/cancel"
 ```
+
+查询示例：`curl -sS "$base/sessions/$SID/messages"`。响应只包含会话 ID、已结束且有用户问题的轮次以及未闭合轮次编号。
+
+```json
+{"session_id":"abc","turns":[{"turn":1,"status":"completed","user":"杭州有哪些景点？","assistant":"推荐西湖。"}],"incomplete_turn":null}
+```
+
+`completed` 展示最终回答；`error`、`cancelled`、`max_steps` 保留原始问题，`assistant` 为 null。
+`incomplete_turn` 是日志末尾尚未闭合的 Turn 编号，闭合时为 null。该接口用于恢复聊天记录；
+异常退出后开放轮次也可能没有活动 Task。查询不会恢复任务、加载 Agent、重放 Surface 或增加打开次数。
+
+每次查询按打开文件时的大小全量读取 JSONL，只处理以换行结束的记录，不修复末行。
+因此 Compact 后仍可查看原始问答。并发写入时，完整行可见、文件 fsync、SQLite 水位提交和任务终态发布
+可能发生在不同时刻；响应只反映这次读取的日志范围，不提供跨资源的原子快照。
 
 202 表示任务已登记。会话在执行阶段加载，因此不存在的会话也可能先返回 202，随后任务以
 `failed` 结束。重复取消返回 `accepted=false`；最终状态请读取任务快照或 `task/end`。

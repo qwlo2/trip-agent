@@ -12,7 +12,7 @@ from context_builder import ContextBuilder
 from data_paths import get_data_paths
 from database.sqlite import get_connection, init_database
 from database.stage1_store import Stage1Store, _ADVANCE_PHASE2_SQL
-from history import HistoryStore
+from history import HistoryStore, project_turns, read_history, validate_history
 from session import Session, SessionIntegrityError
 
 
@@ -77,6 +77,31 @@ class SessionRepository:
             if latest is not None and latest != watermark:
                 Stage1Store().record_turn_end(session_id, latest, activity, connection=conn)
         return session
+
+    def read_messages(self, session_id: str) -> dict:
+        """读取目录指向的日志快照，返回用户可见轮次及开放轮次编号。"""
+        with closing(get_connection()) as conn:
+            row = conn.execute("SELECT event_log_path FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+        if row is None:
+            raise SessionNotFound(session_id)
+        try:
+            path = self.paths.resolve_event_log(session_id, row["event_log_path"])
+        except (ValueError, TypeError) as exc:
+            raise SessionIntegrityError("会话日志路径无效") from exc
+        try:
+            events = read_history(path)
+        except FileNotFoundError as exc:
+            with closing(get_connection()) as conn:
+                if not conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
+                    raise SessionNotFound(session_id) from exc
+            raise SessionIntegrityError("已登记会话缺少日志") from exc
+        except (NotADirectoryError, IsADirectoryError) as exc:
+            raise SessionIntegrityError("会话日志路径无效") from exc
+        try:
+            incomplete = validate_history(events, allow_incomplete=True)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise SessionIntegrityError("会话历史结构无效") from exc
+        return {"session_id": session_id, "turns": project_turns(events), "incomplete_turn": incomplete}
 
     def list_sessions(self, limit: int = SESSION_PAGE_SIZE, offset: int = 0) -> list[dict[str, Any]]:
         """按使用次数降序返回未归档会话。

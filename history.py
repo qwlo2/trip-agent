@@ -25,6 +25,26 @@ class TurnEndReason(str, Enum):
     CANCELLED = "cancelled"
 
 
+def decode_history(content: bytes) -> list[dict[str, Any]]:
+    """解析完整 JSONL 行并验证从零开始的连续序号。"""
+    try:
+        records = [json.loads(line) for line in content.splitlines()]
+    except ValueError as exc:
+        raise SessionIntegrityError(f"日志 JSON 损坏：{exc}") from exc
+    if any(not isinstance(record, dict) or type(record.get("seq")) is not int or record["seq"] != index
+           for index, record in enumerate(records)):
+        raise SessionIntegrityError("History seq 必须从 0 开始连续递增，不能重复或乱序")
+    return records
+
+
+def read_history(path: Path) -> list[dict[str, Any]]:
+    """读取打开文件时的字节范围，忽略末尾尚未写完的行。"""
+    with path.open("rb") as source:
+        snapshot_end = os.fstat(source.fileno()).st_size
+        content = source.read(snapshot_end)
+    return decode_history(content[:content.rfind(b"\n") + 1])
+
+
 class HistoryStore:
     """追加带全局 seq 的历史事件，seq=0 固定为系统身份提示词。"""
 
@@ -58,17 +78,9 @@ class HistoryStore:
                 except OSError as exc:
                     self._write_failed = True
                     raise SessionIntegrityError(f"日志尾部修复失败：{exc}") from exc
-            try:
-                records = [json.loads(line) for line in content[:committed_end].splitlines()]
-            except ValueError as exc:
-                raise SessionIntegrityError(f"日志 JSON 损坏：{exc}") from exc
-        else:
-            records = []
-
+            content = content[:committed_end]
+        records = decode_history(content)
         if records:
-            if any(not isinstance(record, dict) or type(record.get("seq")) is not int or record["seq"] != index
-                   for index, record in enumerate(records)):
-                raise SessionIntegrityError("History seq 必须从 0 开始连续递增，不能重复或乱序")
             self._events = {record["seq"]: deepcopy(record) for record in records}
             self._next_seq = records[-1]["seq"] + 1
             self._write_failed = False
@@ -158,8 +170,10 @@ def track_message(message: dict[str, Any], pending: set[str]) -> None:
         raise ValueError("无效的消息角色")
 
 
-def validate_history(events: list[dict[str, Any]]) -> None:
+def validate_history(events: list[dict[str, Any]], *, allow_incomplete: bool = False) -> int | None:
     """验证结构化历史的 Turn、Step 生命周期和工具调用配对。"""
+    if not events:
+        raise ValueError("缺少有效的 seq=0 系统消息")
     first = events[0]
     if (first["type"] != "message" or first["turn"] != 0 or first["message"]["role"] != "system"
             or not isinstance(first["message"].get("content"), str)):
@@ -219,5 +233,56 @@ def validate_history(events: list[dict[str, Any]]) -> None:
                 raise ValueError("摘要不属于当前会话轮次")
         else:
             raise ValueError(f"未知历史事件：{kind}")
-    if turn is not None or step is not None or pending:
+    if not allow_incomplete and (turn is not None or step is not None or pending):
         raise ValueError("历史存在未闭合 Turn、Step 或工具调用")
+    return turn
+
+
+def parse_final_answer(content: str | None) -> tuple[str, set[str]]:
+    """解析模型的最终 JSON，仅检查回答及来源字段格式。"""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("最终回答不能为空")
+    result = json.loads(content)
+    if not isinstance(result, dict):
+        raise ValueError("最终回答必须是 JSON 对象")
+    answer = result.get("answer")
+    ids = result.get("used_session_ids")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("answer 必须是非空字符串")
+    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+        raise ValueError("used_session_ids 必须是字符串数组")
+    return answer, set(ids)
+
+
+def project_turns(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从已验证的原始事件中投影已结束轮次的用户问题和最终回答。"""
+    turns = []
+    for event in events[1:]:
+        kind = event["type"]
+        if kind == "turn/start":
+            question = last_step = final_message = answer_step = None
+        elif kind == "step/start":
+            last_step = event["step"]
+        elif kind == "message":
+            message = event["message"]
+            if message["role"] == "user" and last_step is None and question is None:
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    question = content
+            elif message["role"] == "assistant":
+                final_message = message
+                answer_step = event.get("step")
+        elif kind == "turn/end":
+            status = event["reason"]
+            answer = None
+            if status == TurnEndReason.COMPLETED:
+                if (question is None or final_message is None or last_step is None or answer_step != last_step
+                        or final_message.get("tool_calls")):
+                    raise SessionIntegrityError("completed Turn 缺少用户问题或最终回答")
+                try:
+                    answer, _ = parse_final_answer(final_message.get("content"))
+                except ValueError as exc:
+                    raise SessionIntegrityError("completed Turn 最终回答格式无效") from exc
+            if question is not None:
+                turns.append({"turn": event["turn"], "status": status, "user": question, "assistant": answer})
+    return turns

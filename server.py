@@ -125,6 +125,11 @@ async def list_sessions(request: Request, limit: Annotated[int, Query(ge=1, le=1
     return [{key: row[key] for key in ("session_id", "name", "is_archived", "usage", "created_at")} for row in rows]
 
 
+@app.get("/sessions/{session_id}/messages")
+async def read_messages(request: Request, session_id: NonBlank):
+    return await request.app.state.runtime.read_messages(session_id)
+
+
 @app.post("/sessions/{session_id}/open")
 async def open_session(request: Request, session_id: NonBlank):
     return {"session_id": await request.app.state.runtime.select_session(session_id)}

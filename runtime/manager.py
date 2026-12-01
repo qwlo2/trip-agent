@@ -113,6 +113,12 @@ class RuntimeManager:
         if session_id in self._owners:
             raise SessionBusy("Session 已有已接受的任务")
 
+    def _check_session_health(self, session_id: str) -> None:
+        if session_id in self._load_failures:
+            raise SessionIntegrityError(self._load_failures[session_id])
+        if session_id in self._sessions:
+            self._sessions[session_id].session.require_usable()
+
     def submit(self, session_id: str, question: str) -> str:
         """提交一轮导游问答，返回可用于查询或等待结果的任务 ID。"""
         if not isinstance(question, str) or not question.strip():
@@ -127,10 +133,7 @@ class RuntimeManager:
         """校验会话和容量，登记任务及会话所有权，再调度执行。Task 创建失败时撤销登记。"""
         self._accepting()
         self._check_idle(session_id)
-        if session_id in self._load_failures:
-            raise SessionIntegrityError(self._load_failures[session_id])
-        if session_id in self._sessions:
-            self._sessions[session_id].session.require_usable()
+        self._check_session_health(session_id)
         if len(self._tasks) - len(self._completed) >= self._max_pending:
             raise TaskCapacityExceeded("任务接收容量已满")
         key = uuid4().hex
@@ -268,6 +271,14 @@ class RuntimeManager:
         """按传入的 limit 和 offset 查询未归档会话，结果按使用次数排序。"""
         with self._manage():
             return await blocking(self._directory.list_sessions, **page)
+
+    async def read_messages(self, session_id: str) -> dict:
+        """在读快照前后检查已知故障，查询可与同会话的写入任务并行。"""
+        with self._manage():
+            self._check_session_health(session_id)
+            snapshot = await blocking(self._directory.read_messages, session_id)
+            self._check_session_health(session_id)
+            return snapshot
 
     async def select_session(self, session_id: str) -> str:
         """记录指定会话被打开，增加使用次数并返回会话 ID。"""

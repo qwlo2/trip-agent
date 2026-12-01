@@ -5,7 +5,7 @@ import json
 import os
 import socket
 import unittest
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
@@ -16,6 +16,7 @@ import uvicorn
 
 import server
 from data_paths import get_data_paths
+from database.sqlite import get_connection
 from runtime.manager import RuntimeManager
 from session import SessionIntegrityError
 from session_repository import LogCleanupError
@@ -93,6 +94,72 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.http.post(f"/sessions/{sid}/tasks", json={"question": "杭州"})
         self.assertEqual((response.status_code, response.json()["status"]), (202, "queued"))
         return response.json()["task_id"]
+
+    async def test_message_history_is_read_only_and_available_during_a_turn(self):
+        sid = await self.create()
+        url = f"/sessions/{sid}/messages"
+
+        def metadata():
+            with closing(get_connection()) as conn:
+                return tuple(conn.execute("""
+                    SELECT usage, updated_at, last_completed_seq FROM sessions
+                    LEFT JOIN stage1_outputs USING (session_id) WHERE session_id=?
+                """, (sid,)).fetchone())
+
+        before = metadata()
+        with patch.object(self.rt, "_get_or_open", side_effect=AssertionError("不应加载 Agent")):
+            result = await self.http.get(url)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {"session_id": sid, "turns": [], "incomplete_turn": None})
+        self.assertEqual(metadata(), before)
+        first = await self.submit(sid)
+        await asyncio.wait_for(self.rt.wait(first), 5)
+        expected = [{"turn": 1, "status": "completed", "user": "杭州", "assistant": "回答"}]
+        entered = asyncio.Event()
+
+        async def held(*args, **kwargs):
+            entered.set()
+            await asyncio.wait_for(self.release.wait(), 5)
+            return completion("第二轮")
+
+        self.model.ask_stream.side_effect = held
+        second = await self.submit(sid)
+        await asyncio.wait_for(entered.wait(), 5)
+        before = metadata()
+        result = await self.http.get(url)
+        self.assertEqual(result.json(), {"session_id": sid, "turns": expected, "incomplete_turn": 2})
+        self.assertEqual(metadata(), before)
+        self.release.set()
+        self.assertEqual((await asyncio.wait_for(self.rt.wait(second), 5))["answer"], "第二轮")
+        self.assertEqual((await self.http.get(url)).json()["turns"][-1]["assistant"], "第二轮")
+
+    async def test_message_history_error_boundaries(self):
+        sid = await self.create()
+        url = f"/sessions/{sid}/messages"
+        self.assertEqual((await self.http.get("/sessions/missing/messages")).status_code, 404)
+        self.assertEqual((await self.http.get("/sessions/%20/messages")).status_code, 422)
+        path = get_data_paths().event_log(sid)
+        system = path.read_bytes()
+        for bad in (None, b"", b'{"seq":0}', system + b"private-broken-json\n",
+                    system + b'{"seq":1}\n', system + b'{"seq":0}\n'):
+            with self.subTest(bad=bad):
+                if bad is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(bad)
+                result = await self.http.get(url)
+                self.assertEqual(result.status_code, 409)
+                self.assertEqual(result.json(), {"detail": "会话状态异常，当前无法继续使用"})
+        path.write_bytes(system)
+        self.assertEqual((await self.http.get(url)).status_code, 200)
+        with closing(get_connection()) as conn, conn:
+            conn.execute("UPDATE sessions SET event_log_path='../invalid' WHERE session_id=?", (sid,))
+        self.assertEqual((await self.http.get(url)).status_code, 409)
+        with patch.object(self.rt._directory, "read_messages", side_effect=RuntimeError("private")):
+            result = await self.http.get(url)
+            self.assertEqual((result.status_code, result.json()), (500, {"detail": "服务处理请求失败"}))
+        await self.rt.shutdown()
+        self.assertEqual((await self.http.get(url)).status_code, 503)
 
     async def test_sessions_and_lifespan(self):
         h = await self.http.get("/health")

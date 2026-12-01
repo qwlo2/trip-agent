@@ -61,6 +61,79 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def wait_task(self, key):
         return await asyncio.wait_for(self.runtime.wait(key), 5)
 
+    async def test_history_is_preserved_by_compact(self):
+        rt = await self.setup_runtime()
+        for question in ("计划" * 1600, "住宿" * 1600):
+            self.assertEqual((await self.wait_task(rt.submit(self.a, question)))["status"], "completed")
+        before = await rt.read_messages(self.a)
+        self.assertEqual(len(before["turns"]), 2)
+        self.client.ask.return_value = response("仅供模型参考的摘要")
+        compact = await self.wait_task(rt.submit_compact(self.a))
+        self.assertEqual(compact["result"].status, "compacted")
+        self.assertEqual(await rt.read_messages(self.a), before)
+
+    async def test_history_read_rechecks_known_faults(self):
+        rt = await self.setup_runtime()
+        rt._load_failures[self.b] = "加载故障"
+        with patch.object(self.directory, "read_messages") as reader:
+            with self.assertRaisesRegex(SessionIntegrityError, "加载故障"):
+                await rt.read_messages(self.b)
+            reader.assert_not_called()
+        await self.wait_task(rt.submit(self.a, "完成"))
+        captured, release = threading.Event(), self.gate(True)
+        read = self.directory.read_messages
+
+        def held(sid):
+            result = read(sid)
+            captured.set()
+            self.assertTrue(release.wait(5))
+            return result
+
+        with patch.object(self.directory, "read_messages", held):
+            query = asyncio.create_task(rt.read_messages(self.a))
+            self.assertTrue(await asyncio.to_thread(captured.wait, 4))
+            rt._sessions[self.a].session.failure_reason = "投影故障"
+            release.set()
+            with self.assertRaisesRegex(SessionIntegrityError, "投影故障"):
+                await asyncio.wait_for(query, 5)
+
+    async def test_cancelled_history_read_drains_without_cancelling_turn(self):
+        rt = await self.setup_runtime(max_concurrent_tasks=1)
+        entered, finish = asyncio.Event(), self.gate()
+        async def model(*args, **options):
+            entered.set()
+            await asyncio.wait_for(finish.wait(), 5)
+            return completion("完成")
+
+        self.client.ask_stream.side_effect = model
+        key = rt.submit(self.a, "问题")
+        await asyncio.wait_for(entered.wait(), 4)
+        captured, release = threading.Event(), self.gate(True)
+        read = self.directory.read_messages
+
+        def held(sid):
+            snapshot = read(sid)
+            captured.set()
+            self.assertTrue(release.wait(5))
+            return snapshot
+
+        with patch.object(self.directory, "read_messages", held):
+            query = asyncio.create_task(rt.read_messages(self.a))
+            self.assertTrue(await asyncio.to_thread(captured.wait, 4))
+            query.cancel()
+            shutdown = asyncio.create_task(rt.shutdown())
+            finish.set()
+            self.assertEqual((await self.wait_task(key))["status"], "completed")
+            self.assertEqual(rt.state, RuntimeState.CLOSING)
+            self.assertFalse(query.done())
+            self.assertFalse(shutdown.done())
+            self.client.close.assert_not_awaited()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(query, 5)
+            await asyncio.wait_for(shutdown, 5)
+            self.client.close.assert_awaited_once()
+
     def assert_task_failure(self, snapshot, public_message, internal_detail):
         self.assertEqual((snapshot["status"], snapshot["error"]), ("failed", public_message))
         error = self.runtime._tasks[snapshot["task_id"]].task.exception()

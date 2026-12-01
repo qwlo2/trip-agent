@@ -11,7 +11,7 @@ from client import AsyncTripClient
 from database.phase2_store import Phase2Store
 from memory.reader import turn_memory_prompt
 from memory.tools import register_memory_tools
-from history import TurnEndReason, tool_call_ids
+from history import TurnEndReason, parse_final_answer, tool_call_ids
 from runtime.blocking import blocking
 from session import Session, SessionIntegrityError
 from tool_executor import ToolExecutionMode, ToolExecutor
@@ -27,22 +27,6 @@ SYSTEM_PROMPT = """你是一名中文旅游导游，帮助用户了解景点、�
 区分已查询的信息和一般建议；不要编造营业时间、票价、房价、实时天气或预订情况。
 查询结果不足时明确说明，并给出可行的后续建议。
 """
-
-
-def parse_final_answer(content: str | None) -> tuple[str, set[str]]:
-    """解析模型的最终 JSON，仅检查回答及来源字段格式。"""
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("最终回答不能为空")
-    result = json.loads(content)
-    if not isinstance(result, dict):
-        raise ValueError("最终回答必须是 JSON 对象")
-    answer = result.get("answer")
-    ids = result.get("used_session_ids")
-    if not isinstance(answer, str) or not answer.strip():
-        raise ValueError("answer 必须是非空字符串")
-    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
-        raise ValueError("used_session_ids 必须是字符串数组")
-    return answer, set(ids)
 
 
 class GuideAgent:
