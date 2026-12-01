@@ -158,7 +158,7 @@ def track_message(message: dict[str, Any], pending: set[str]) -> None:
         raise ValueError("无效的消息角色")
 
 
-def track_message(events: list[dict[str, Any]]) -> None:
+def validate_history(events: list[dict[str, Any]]) -> None:
     """验证结构化历史的 Turn、Step 生命周期和工具调用配对。"""
     first = events[0]
     if (first["type"] != "message" or first["turn"] != 0 or first["message"]["role"] != "system"
