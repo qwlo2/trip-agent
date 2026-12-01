@@ -48,7 +48,7 @@ memmory
             流式输出：（deque+event）
                 为每个taskeRcord增加事件缓冲区，缓冲区封装了deque+event，将task新增信息放入deque，然后通过event通知消费者将新增信息消费（消费者可以是多个，若不同页面打开同一个session）
             ui展示：
-                采用保留json+原始delta，后续根据web的ui提取answer
+                采用保留json+原始delta，在web层提取answer
 
     接入FastAPI：
           （这里将服务器进行了拆分，分为三个部分，网络服务层，Web 应用层，实际业务
