@@ -161,6 +161,24 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await self.rt.shutdown()
         self.assertEqual((await self.http.get(url)).status_code, 503)
 
+    async def test_web_static_routes_and_local_access(self):
+        page = await self.http.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("text/html", page.headers["content-type"])
+        for path, mime in (("/static/style.css", "text/css"), ("/static/app.js", "javascript")):
+            self.assertIn(path, page.text)
+            asset = await self.http.get(path)
+            self.assertEqual(asset.status_code, 200)
+            self.assertIn(mime, asset.headers["content-type"])
+            self.assertTrue(asset.content)
+        for path in ("/", "/static/app.js"):
+            self.assertEqual((await self.http.get(path, headers={"Host": "outside.test"})).status_code, 400)
+            self.assertEqual((await self.http.get(path, headers={"Origin": "null"})).status_code, 403)
+        self.assertEqual((await self.http.get("/docs")).status_code, 200)
+        schema = (await self.http.get("/openapi.json")).json()
+        self.assertNotIn("/", schema["paths"])
+        self.assertEqual((await self.http.get("/health")).json(), {"status": "running"})
+
     async def test_sessions_and_lifespan(self):
         h = await self.http.get("/health")
         self.assertEqual((h.status_code, h.json()), (200, {"status": "running"}))

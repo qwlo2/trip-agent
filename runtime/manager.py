@@ -64,10 +64,9 @@ class RuntimeManager:
         self._sessions: dict[str, GuideAgent] = {}
         # 只有不能构造 Session 的加载故障才在这里保存，已发布会话使用 Session.failure_reason。
         self._load_failures: dict[str, str] = {}
-        """owners{session-id:key},
-           key时uuid4()生成的唯一值,用来控制session的唯一并发
-            tasks{key:task}"""
+       # 会话 ID -> 独占所有者 ID（业务任务或管理操作）
         self._owners: dict[str, str] = {}
+        # 任务 ID -> 业务任务记录
         self._tasks: dict[str, TaskRecord] = {}
         self._completed = deque()
         self._management = set()

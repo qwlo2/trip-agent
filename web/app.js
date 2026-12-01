@@ -1,0 +1,436 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const ACTIVE = new Set(["queued", "running", "cancelling"]);
+const statusText = {queued: "等待执行", running: "正在处理", cancelling: "正在停止",
+    completed: "正在读取最终历史", cancelled: "已停止", failed: "回答失败"};
+const historyStatus = {cancelled: "已停止", error: "回答失败", max_steps: "已达到最大执行步数"};
+const storageKey = "trip-agent.lastSession";
+const state = {
+    sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false,
+    sessionId: null, history: [], incomplete: null, task: null, source: null,
+    version: 0, loading: false, submitting: false, stopping: false,
+    phase: "", error: "", retry: "", title: "新聊天"
+};
+const sessionUrl = id => "/sessions/" + encodeURIComponent(id);
+const taskUrl = id => "/tasks/" + encodeURIComponent(id);
+
+async function request(path, body, method = "GET") {
+    let response;
+    try {
+        response = await fetch(path, body === undefined ? {method} : {
+            method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+        });
+    } catch {
+        throw new Error("网络连接失败，请检查连接后重新加载。");
+    }
+    if (response.status === 204) return null;
+    let data;
+    try {
+        data = await response.json();
+    } catch {
+        throw new Error("服务返回了无法读取的响应，请重新加载。");
+    }
+    if (!response.ok) {
+        const error = new Error(typeof data?.detail === "string" ? data.detail : "服务请求失败");
+        error.status = response.status;
+        throw error;
+    }
+    return data;
+}
+
+function element(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text;
+    return node;
+}
+
+function navigation(show) {
+    document.body.classList.toggle("nav-open", show);
+    $("menu").setAttribute("aria-expanded", String(show));
+}
+
+function renderSessions() {
+    const list = document.createDocumentFragment();
+    for (const item of state.sessions) {
+        const button = element("button", "", item.name);
+        button.title = item.name;
+        if (item.session_id === state.sessionId) button.setAttribute("aria-current", "page");
+        button.onclick = () => selectSession(item.session_id, item.name);
+        list.append(button);
+    }
+    $("sessions").replaceChildren(list);
+    $("more").hidden = !state.more;
+    $("more").disabled = state.listBusy;
+}
+
+async function loadSessions(reset) {
+    const token = ++state.listVersion;
+    const offset = reset ? 0 : state.offset;
+    state.listBusy = true;
+    $("more").disabled = true;
+    try {
+        const rows = await request("/sessions?limit=25&offset=" + offset);
+        if (token !== state.listVersion) return;
+        const items = new Map((reset ? [] : state.sessions).map(s => [s.session_id, s]));
+        for (const row of rows) items.set(row.session_id, row);
+        state.sessions = [...items.values()];
+        state.offset = offset + rows.length;
+        state.more = rows.length === 25;
+    } finally {
+        if (token === state.listVersion) {
+            state.listBusy = false;
+            renderSessions();
+        }
+    }
+}
+
+function resizeInput() {
+    const input = $("question");
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 170) + "px";
+}
+
+function controls() {
+    const task = state.task;
+    const orphan = state.incomplete !== null && !(task?.kind === "turn" && task.turn === state.incomplete);
+    const notes = [state.error, state.phase, orphan ? "历史中有未闭合的轮次 " + state.incomplete : ""];
+    const text = notes.filter(Boolean).join("\n");
+    if ($("feedback").textContent !== text) $("feedback").textContent = text;
+    $("feedback").classList.toggle("error", Boolean(state.error));
+    $("retry").hidden = !state.retry;
+    $("retry").textContent = state.retry === "connect" ? "重新连接" : "重新加载";
+    $("retry").disabled = state.loading || state.submitting;
+    $("send").hidden = Boolean(task);
+    $("send").disabled = !($("question").value.trim()) || Boolean(task) ||
+        state.loading || state.submitting || state.retry === "load" || orphan;
+    $("question").readOnly = state.submitting;
+    $("stop").hidden = !task;
+    $("stop").disabled = !task || state.stopping || task.status === "cancelling";
+    $("new-chat").disabled = state.submitting;
+    $("reload").disabled = state.submitting || state.loading;
+}
+
+function render(scroll = "near") {
+    const pane = $("scroll");
+    const near = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+    const list = document.createDocumentFragment();
+    for (const turn of state.history) {
+        const user = element("div", "user", turn.user);
+        user.dataset.turn = turn.turn;
+        list.append(user);
+        if (turn.assistant !== null) {
+            const reply = document.createElement("div");
+            const copy = element("button", "copy quiet", "复制回答");
+            copy.onclick = async () => {
+                try {
+                    await navigator.clipboard.writeText(turn.assistant);
+                    copy.textContent = "已复制";
+                } catch {
+                    copy.textContent = "复制失败，请选择文本复制";
+                }
+            };
+            reply.append(element("div", "answer", turn.assistant), copy);
+            list.append(reply);
+        } else {
+            list.append(element("div", "outcome", historyStatus[turn.status]));
+        }
+    }
+    const task = state.task;
+    if (task?.kind === "turn" && !state.history.some(t => t.turn === task.turn)) {
+        const temp = element("div", "user", task.question);
+        temp.dataset.taskId = task.task_id;
+        list.append(temp);
+    }
+    $("welcome").hidden = Boolean(state.history.length || task || state.incomplete !== null || state.loading || state.error);
+    $("messages").replaceChildren(list);
+    $("title").textContent = state.title;
+    controls();
+    if (scroll === "bottom" || (scroll === "near" && near)) pane.scrollTop = pane.scrollHeight;
+}
+
+function closeStream() {
+    state.source?.close();
+    state.source = null;
+}
+
+function resetView(id, title) {
+    closeStream();
+    state.version++;
+    Object.assign(state, {sessionId: id, title, history: [], incomplete: null, task: null,
+        submitting: false, stopping: false, loading: Boolean(id), phase: "", error: "", retry: ""});
+    if (id) localStorage.setItem(storageKey, id);
+    else localStorage.removeItem(storageKey);
+    $("question").value = "";
+    resizeInput();
+    navigation(false);
+    renderSessions();
+    render();
+    return state.version;
+}
+
+function problem(error, retry = "load") {
+    state.error = error.message;
+    state.retry = retry;
+    controls();
+}
+
+async function loadHistory(v) {
+    const result = await request(sessionUrl(state.sessionId) + "/messages");
+    if (v !== state.version) return;
+    state.history = result.turns;
+    state.incomplete = result.incomplete_turn;
+}
+
+function phaseFor(task) {
+    const prefix = task.kind === "compact" ? "会话压缩 · " : "";
+    return prefix + statusText[task.status];
+}
+
+async function finish(v, snapshot) {
+    closeStream();
+    state.task = null;
+    state.loading = true;
+    state.stopping = false;
+    state.phase = snapshot ? (snapshot.error || statusText[snapshot.status]) : "正在读取历史";
+    state.error = state.retry = "";
+    render();
+    try {
+        await loadHistory(v);
+        if (v !== state.version) return;
+        if (!snapshot || snapshot.status === "completed") state.phase = "";
+    } catch (error) {
+        if (v === state.version) problem(error);
+    } finally {
+        if (v === state.version) {
+            state.loading = false;
+            render();
+        }
+    }
+}
+
+async function confirmTask(v, id, subscribe) {
+    let snapshot;
+    try {
+        snapshot = await request(taskUrl(id));
+    } catch (error) {
+        if (v !== state.version || state.task?.task_id !== id) return;
+        if (error.status === 404) return finish(v, null);
+        problem(error, "connect");
+        return;
+    }
+    if (v !== state.version || state.task?.task_id !== id) return;
+    if (!ACTIVE.has(snapshot.status)) return finish(v, snapshot);
+    state.task = snapshot;
+    state.phase = phaseFor(snapshot);
+    state.retry = subscribe ? "" : "connect";
+    state.error = subscribe ? "" : "实时连接已断开。";
+    render();
+    if (subscribe) watch(v, id);
+}
+
+function watch(v, id) {
+    closeStream();
+    const source = new EventSource(taskUrl(id) + "/events?after=0");
+    state.source = source;
+    const current = () => v === state.version && state.source === source && state.task?.task_id === id;
+    const phases = {"step/start": "正在处理", "llm/start": "正在生成回答", "llm/content_delta": "正在生成回答",
+        "llm/end": "正在处理", "tool/start": "正在调用工具", "tool/end": "正在处理", "step/end": "正在处理"};
+    for (const type of ["task/queued", "task/running", "task/cancelling", ...Object.keys(phases), "stream/gap"]) {
+        source.addEventListener(type, () => {
+            if (!current() || state.task.status === "cancelling") return;
+            if (type === "task/cancelling") state.task.status = "cancelling";
+            if (type === "task/running") state.task.status = "running";
+            state.phase = phases[type] || phaseFor(state.task);
+            controls();
+        });
+    }
+    source.addEventListener("task/end", event => {
+        if (current()) finish(v, JSON.parse(event.data));
+    });
+    source.onerror = () => {
+        if (!current()) return;
+        closeStream();
+        confirmTask(v, id, false);
+    };
+}
+
+async function recover(v, scroll) {
+    const tasks = await request("/tasks");
+    if (v !== state.version) return;
+    const found = tasks.find(t => t.session_id === state.sessionId && ACTIVE.has(t.status));
+    await loadHistory(v);
+    if (v !== state.version) return;
+    state.task = found || null;
+    state.error = state.retry = state.phase = "";
+    if (found) await confirmTask(v, found.task_id, true);
+    if (v === state.version) render(scroll);
+}
+
+async function selectSession(id, title) {
+    if (state.submitting) return;
+    const v = resetView(id, title);
+    try {
+        await request(sessionUrl(id) + "/open", undefined, "POST");
+        if (v === state.version) await recover(v, "bottom");
+    } catch (error) {
+        if (v !== state.version) return;
+        if (error.status === 404) {
+            resetView(null, "新聊天");
+            return;
+        }
+        problem(error);
+    } finally {
+        if (v === state.version) {
+            state.loading = false;
+            render();
+        }
+    }
+}
+
+async function refresh() {
+    if (state.submitting || state.loading) return;
+    const v = ++state.version;
+    closeStream();
+    state.loading = true;
+    state.error = state.phase = state.retry = "";
+    controls();
+    try {
+        const health = await request("/health");
+        if (v !== state.version) return;
+        $("service").textContent = health.status === "running" ? "服务已连接" : "服务未就绪";
+        $("service").classList.toggle("online", health.status === "running");
+        await loadSessions(true);
+        if (v !== state.version) return;
+        if (state.sessionId) {
+            await recover(v, "near");
+        } else {
+            const saved = localStorage.getItem(storageKey);
+            if (saved) {
+                const item = state.sessions.find(s => s.session_id === saved);
+                await selectSession(saved, item?.name || "旅行会话");
+            }
+        }
+    } catch (error) {
+        if (v !== state.version) return;
+        $("service").textContent = "连接异常";
+        $("service").classList.remove("online");
+        if (error.status === 404 && state.sessionId) resetView(null, "新聊天");
+        else problem(error);
+    } finally {
+        if (v === state.version) {
+            state.loading = false;
+            render();
+        }
+    }
+}
+
+async function submit(event) {
+    event.preventDefault();
+    if ($("send").disabled) return;
+    const v = state.version;
+    const question = $("question").value;
+    state.submitting = true;
+    state.error = state.phase = state.retry = "";
+    controls();
+    try {
+        if (!state.sessionId) {
+            const name = Array.from(question.trim().replace(/[\r\n]+/g, " ")).slice(0, 30).join("");
+            const {session_id: id} = await request("/sessions", {name}, "POST");
+            if (v !== state.version) return;
+            state.sessionId = id;
+            state.title = name;
+            localStorage.setItem(storageKey, id);
+            await loadSessions(true);
+        }
+        const accepted = await request(sessionUrl(state.sessionId) + "/tasks", {question}, "POST");
+        if (v !== state.version) return;
+        state.task = {...accepted, session_id: state.sessionId, question, turn: null, kind: "turn"};
+        state.phase = phaseFor(state.task);
+        $("question").value = "";
+        resizeInput();
+        render("bottom");
+        state.submitting = false;
+        await confirmTask(v, accepted.task_id, true);
+    } catch (error) {
+        if (v !== state.version) return;
+        // POST 结果可能未知。只重查目录、任务和历史，保留草稿供用户决定。
+        try {
+            if (state.sessionId) await recover(v, "near");
+            else await loadSessions(true);
+            if (v === state.version) state.error = error.message;
+        } catch (readError) {
+            if (v === state.version) problem(readError);
+        }
+    } finally {
+        if (v === state.version) {
+            state.submitting = false;
+            render();
+        }
+    }
+}
+
+async function stop() {
+    const task = state.task;
+    if (!task || $("stop").disabled) return;
+    const v = state.version;
+    state.stopping = true;
+    controls();
+    try {
+        const result = await request(taskUrl(task.task_id) + "/cancel", undefined, "POST");
+        if (v !== state.version || state.task?.task_id !== task.task_id) return;
+        if (!ACTIVE.has(result.status)) return await confirmTask(v, task.task_id, false);
+        state.task.status = result.status;
+        state.phase = phaseFor(state.task);
+    } catch (error) {
+        if (v !== state.version || state.task?.task_id !== task.task_id) return;
+        if (error.status === 404) return await finish(v, null);
+        problem(error);
+    } finally {
+        if (v === state.version && state.task?.task_id === task.task_id) {
+            state.stopping = false;
+            controls();
+        }
+    }
+}
+
+$("composer").onsubmit = submit;
+$("question").oninput = () => { resizeInput(); controls(); };
+$("question").onkeydown = event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        if (!event.repeat) $("composer").requestSubmit();
+    }
+};
+$("new-chat").onclick = () => { resetView(null, "新聊天"); $("question").focus(); };
+$("ideas").onclick = event => {
+    const idea = event.target.closest("[data-prompt]");
+    if (idea && !state.submitting) {
+        $("question").value = idea.dataset.prompt;
+        resizeInput();
+        controls();
+        $("question").focus();
+    }
+};
+$("more").onclick = async () => {
+    const v = state.version;
+    try { await loadSessions(false); }
+    catch (error) { if (v === state.version) problem(error); }
+};
+$("reload").onclick = refresh;
+$("retry").onclick = async () => {
+    if (state.retry !== "connect" || !state.task) return refresh();
+    const v = state.version;
+    state.loading = true;
+    controls();
+    try { await confirmTask(v, state.task.task_id, true); }
+    finally { if (v === state.version) { state.loading = false; controls(); } }
+};
+$("stop").onclick = stop;
+$("menu").onclick = () => navigation(!document.body.classList.contains("nav-open"));
+$("shade").onclick = () => navigation(false);
+document.addEventListener("keydown", event => { if (event.key === "Escape") navigation(false); });
+window.addEventListener("pagehide", closeStream);
+
+refresh();

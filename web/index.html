@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Trip Agent · 旅行对话</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <aside id="sidebar" aria-label="聊天侧边栏">
+    <div class="brand"><span class="compass" aria-hidden="true"></span>Trip Agent</div>
+    <button id="new-chat"><span aria-hidden="true">＋</span> 新建聊天</button>
+    <h2>历史对话</h2>
+    <nav id="sessions" aria-label="历史对话"></nav>
+    <button id="more" class="quiet" hidden>加载更多</button>
+    <footer><span id="service" role="status">正在连接</span><button id="reload" class="quiet">重新加载</button></footer>
+  </aside>
+  <button id="shade" aria-label="关闭侧边栏" tabindex="-1"></button>
+  <main>
+    <header>
+      <button id="menu" aria-controls="sidebar" aria-expanded="false" aria-label="打开会话列表">☰</button>
+      <span class="workspace">旅行对话</span><span class="divider" aria-hidden="true">/</span>
+      <strong id="title">新聊天</strong>
+    </header>
+    <section id="scroll" aria-label="聊天记录">
+      <div id="welcome">
+        <span class="compass large" aria-hidden="true"></span>
+        <h1>这次，想去哪里？</h1>
+        <p>告诉我目的地、旅行天数，或从一个问题开始。</p>
+        <div id="ideas">
+          <button data-prompt="帮我规划杭州三日游。">规划行程 <span>↗</span></button>
+          <button data-prompt="我想周末出发，有哪些目的地值得一去？">寻找目的地 <span>↗</span></button>
+          <button data-prompt="旅行前有哪些行李和交通事项需要准备？">出行准备 <span>↗</span></button>
+        </div>
+      </div>
+      <div id="messages" class="column"></div>
+    </section>
+    <div class="composer-area column">
+      <div id="feedback" role="status" aria-live="polite"></div>
+      <button class="quiet" id="retry" hidden>重新加载</button>
+      <form id="composer">
+        <textarea id="question" rows="1" placeholder="输入你的旅行问题…" aria-label="旅行问题"></textarea>
+        <div class="actions">
+          <span>Enter 发送 · Shift + Enter 换行</span>
+          <button id="send" type="submit" aria-label="发送问题" title="发送问题" disabled>↑</button>
+          <button id="stop" type="button" hidden>■ 停止生成</button>
+        </div>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

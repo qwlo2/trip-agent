@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -35,7 +37,14 @@ async def lifespan(app: FastAPI):
         await wait_finished(asyncio.create_task(runtime.shutdown()))
 
 
+WEB_DIR = Path(__file__).resolve().parent / "web"
 app = FastAPI(title="trip-agent", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def index():
+    return FileResponse(WEB_DIR / "index.html")
 
 
 def non_blank(value: str) -> str:
