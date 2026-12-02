@@ -46,11 +46,32 @@ h1 { font: 550 clamp(29px,4vw,46px)/1.3 "Songti SC","Noto Serif CJK SC",serif; l
 #ideas button { background: #fffefa; border: 1px solid var(--line); border-radius: 20px; font-size: 13px; padding: 7px 13px; }
 #ideas button:hover { border-color: #899e90; }
 #ideas span { padding-left: 7px; color: #687967; }
-#messages { display: grid; gap: 16px; }
+#messages { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 #messages:not(:empty) { padding-block: 28px; }
 .user,.answer { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
 .user { justify-self: end; max-width: 84%; padding: 9px 16px; border-radius: 16px 16px 4px 16px; background: #eaece6; }
 .answer { color: #242f29; }
+.answer.markdown { white-space: normal; min-width: 0; line-height: 1.75; }
+.markdown :is(h1,h2,h3,h4,h5,h6) { margin: 1em 0 .35em; font-family: inherit; font-weight: 650; line-height: 1.4; letter-spacing: normal; }
+.markdown h1 { font-size: 1.45em; }
+.markdown h2 { font-size: 1.25em; }
+.markdown h3 { font-size: 1.12em; }
+.markdown :is(h4,h5,h6) { font-size: 1em; }
+.markdown :is(p,ul,ol,blockquote,pre,table) { margin: .65em 0; }
+.markdown :is(ul,ol) { padding-inline-start: 1.6em; }
+.markdown li > :is(ul,ol) { margin-block: .2em; }
+.markdown blockquote { border-inline-start: 3px solid #a3b6a8; padding-inline-start: 1em; color: var(--muted); }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.markdown a { color: var(--green); text-underline-offset: .16em; }
+.markdown a:hover { color: #397154; }
+.markdown code { font: .92em ui-monospace, monospace; background: #f0f1eb; border-radius: 4px; padding: .1em .3em; }
+.markdown pre { max-width: 100%; overflow-x: auto; white-space: pre; padding: 14px; border-radius: 8px; background: #f0f1eb; }
+.markdown pre code { white-space: inherit; overflow-wrap: normal; padding: 0; }
+.markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.markdown :is(th,td) { padding: .35em .75em; border: 1px solid var(--line); text-align: start; }
+.markdown th { background: #edf1eb; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
 .copy { margin-top: 5px; font-size: 12px; }
 .outcome { color: var(--muted); font-size: 13px; }
 .composer-area { padding-block: 6px 20px; }

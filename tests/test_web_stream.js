@@ -57,7 +57,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
             createElement: () => new Element(), createDocumentFragment: () => new Element(),
             createTextNode: data => ({data, appendData(text) { this.data += text; }}),
         },
-        window: {addEventListener() {}},
+        addEventListener() {},
         localStorage: {getItem: () => "a", setItem() {}, removeItem() {}},
         fetch: async url => {
             if (routes.has(url)) return routes.get(url)();
@@ -70,6 +70,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
             throw Error(url);
         },
     });
+    ctx.window = ctx;
     for (const script of scripts) await vm.runInContext(script, ctx);
     const emit = (type, data) => streams.at(-1).emit(type, data);
     const step = (n, type = "llm/start") => {
@@ -81,7 +82,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
         text: () => reply()?.firstChild.data, state: vm.runInContext("state", ctx)};
 }
 
-test("只增量写入当前 Text，保留历史节点及阅读位置", async () => {
+test("只增量写入当前 Text，保留历史节点及阅读位置", async t => {
     const p = await page();
     const pane = p.elements.get("scroll");
     p.emit("task/queued"); p.emit("task/running");
@@ -89,6 +90,7 @@ test("只增量写入当前 Text，保留历史节点及阅读位置", async () 
     assert.equal(p.state.task.turn, 5);
     const [previous] = p.messages();
     const node = p.reply().firstChild;
+    const renderMarkdown = t.mock.method(vm.runInContext("markdown", p.ctx), "render");
     Object.assign(pane, {scrollHeight: 500, scrollTop: 310, clientHeight: 150});
     p.delta('{"ans');
     assert.ok(p.reply().hidden);
@@ -103,6 +105,7 @@ test("只增量写入当前 Text，保留历史节点及阅读位置", async () 
     assert.equal(p.reply().firstChild, node);
     assert.equal(p.messages()[0], previous);
     assert.equal(p.messages().length, 4);
+    assert.equal(renderMarkdown.mock.callCount(), 0);
     p.ctx.render();
     assert.notEqual(p.reply().firstChild, node);
     assert.equal(p.reply().children.length, 1);
@@ -169,8 +172,9 @@ test("取消失败可继续生成，服务器确认后等待真实终态", async
     assert.equal(p.text(), "正文继续");
     p.emit("stream/gap");
     assert.equal(p.text(), "");
-    p.emit("task/end", {...p.model.task, turn: 5, status: "completed", answer: "已提交"});
-    assert.equal(p.text(), "已提交");
+    p.emit("task/end", {...p.model.task, turn: 5, status: "completed", answer: "**已提交**"});
+    assert.equal(p.reply(), undefined);
+    assert.equal(p.messages().at(-1).innerHTML, "<p><strong>已提交</strong></p>\n");
     await settled();
 });
 
@@ -181,8 +185,9 @@ test("完成快照校正预览，等待历史期间迟到的查询不能重新�
     p.routes.set("/sessions/a/messages", () => new Promise(r => {resolveHistory = r;}));
     p.routes.set("/tasks/task", () => new Promise(r => {resolveTask = r;}));
     const pending = p.ctx.confirmTask(p.state.version, "task", true);
-    p.emit("task/end", {...p.model.task, turn: 5, status: "completed", answer: "完整回答"});
-    assert.equal(p.text(), "完整回答");
+    p.emit("task/end", {...p.model.task, turn: 5, status: "completed", answer: "**完整回答**"});
+    assert.equal(p.reply(), undefined);
+    assert.equal(p.messages().at(-1).innerHTML, "<p><strong>完整回答</strong></p>\n");
     assert.equal(p.state.task, null);
     assert.equal(p.state.loading, true);
     assert.equal(p.elements.get("send").disabled, true);
@@ -194,7 +199,7 @@ test("完成快照校正预览，等待历史期间迟到的查询不能重新�
     resolveHistory(response({turns: [oldTurn, finalTurn], incomplete_turn: null}));
     await settled();
     assert.equal(p.reply(), undefined);
-    assert.equal(p.messages().at(-1).firstChild.textContent, "历史回答");
+    assert.equal(p.messages().at(-1).firstChild.innerHTML, "<p>历史回答</p>\n");
 });
 
 test("已持久化的轮次及独立 Compact 不生成预览", async () => {
@@ -231,7 +236,7 @@ for (const status of ["failed", "cancelled", "evicted"]) {
             assert.equal(p.state.phase, "安全提示");
             assert.equal(p.messages().at(-1).textContent, "回答失败");
         }
-        if (status === "evicted") assert.equal(p.messages().at(-1).firstChild.textContent, "历史回答");
+        if (status === "evicted") assert.equal(p.messages().at(-1).firstChild.innerHTML, "<p>历史回答</p>\n");
     });
 }
 
@@ -252,8 +257,9 @@ test("提交问题后开始流式展示，终态历史读取失败可重新加�
     p.delta("西湖");
     assert.equal(node.data, "杭州西湖");
     p.routes.set("/sessions/a/messages", () => response({}, 500));
-    p.emit("task/end", {...p.model.task, status: "completed", answer: "最终回答"});
-    assert.equal(p.text(), "最终回答");
+    p.emit("task/end", {...p.model.task, status: "completed", answer: "**最终回答**"});
+    assert.equal(p.reply(), undefined);
+    assert.equal(p.messages().at(-1).innerHTML, "<p><strong>最终回答</strong></p>\n");
     await settled();
     assert.equal(p.state.history.length, 0);
     assert.equal(p.state.retry, "load");
@@ -261,6 +267,47 @@ test("提交问题后开始流式展示，终态历史读取失败可重新加�
     p.model.task.status = "completed";
     p.model.history = [finalTurn];
     await p.ctx.refresh();
-    assert.equal(p.messages().at(-1).firstChild.textContent, "历史回答");
+    assert.equal(p.messages().at(-1).firstChild.innerHTML, "<p>历史回答</p>\n");
     assert.equal(p.reply(), undefined);
+});
+
+test("历史回答使用实际 Markdown 发行库，复制保留原文", async () => {
+    const source = ["# 杭州 🚀", "", "**粗体** *斜体* ~~删除~~", "", "1. 西湖", "   - 漫步",
+        "", "> 引用", "", "---", "", "|时间|行程|", "|---|---|", "|早晨|湖滨|",
+        "", "行内 `code`", "", "```js", "  hello()"].join("\n");
+    const p = await page({history: [{...oldTurn, assistant: source}]});
+    const [answer, copy] = p.messages()[1].children;
+    for (const part of ["<h1>杭州 🚀</h1>", "<strong>粗体</strong>", "<em>斜体</em>", "<s>删除</s>",
+        "<ol>", "<li>西湖\n<ul>", "<blockquote>", "<hr>", "<table>", "<th>时间</th>", "<td>湖滨</td>",
+        "<code>code</code>", '<pre><code class="language-js">  hello()</code></pre>']) {
+        assert.ok(answer.innerHTML.includes(part), part);
+    }
+    let copied;
+    p.ctx.navigator = {clipboard: {writeText: async text => { copied = text; }}};
+    await copy.onclick();
+    assert.equal(copied, source);
+    assert.equal(p.state.history[0].assistant, source);
+});
+
+test("完整回答转义原始标签并限制链接及图片", async () => {
+    const p = await page();
+    const tags = ['<script></script>', '<img src=x onerror="example">', '<iframe></iframe>',
+        '<svg></svg>', '<b onclick="example">内容</b>'];
+    for (const input of tags) {
+        assert.equal(p.ctx.renderMarkdown(input).innerHTML,
+            "<p>" + input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+                .replaceAll('"', "&quot;") + "</p>\n");
+    }
+    const urls = ["javascript:example", "javascript&#58;example", "data:text/plain,example",
+        "vbscript:example", "file:///tmp", "blob:example", "/sessions", "//example.org"];
+    for (const url of urls) assert.doesNotMatch(p.ctx.renderMarkdown("[链接](" + url + ")").innerHTML, /<a\b/);
+    for (const scheme of ["http", "https"]) {
+        const url = scheme + "://example.org";
+        assert.equal(p.ctx.renderMarkdown("[链接](" + url + ")").innerHTML,
+            '<p><a href="' + url + '" target="_blank" rel="noopener noreferrer">链接</a></p>\n');
+        assert.doesNotMatch(p.ctx.renderMarkdown(url).innerHTML, /<a\b/);
+        assert.doesNotMatch(p.ctx.renderMarkdown("![图片](" + url + ")").innerHTML, /<img\b/);
+    }
+    assert.equal(p.ctx.renderMarkdown("```\n<iframe>\n```").innerHTML,
+        "<pre><code>&lt;iframe&gt;\n</code></pre>\n");
 });

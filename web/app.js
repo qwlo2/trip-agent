@@ -1,5 +1,14 @@
 "use strict";
 
+const markdown = window.markdownit({html: false, linkify: false, typographer: false, breaks: false});
+markdown.disable("image");
+markdown.validateLink = url => /^https?:\/\//i.test(url);
+markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+    tokens[index].attrSet("target", "_blank");
+    tokens[index].attrSet("rel", "noopener noreferrer");
+    return renderer.renderToken(tokens, index, options);
+};
+
 const $ = id => document.getElementById(id);
 const ACTIVE = new Set(["queued", "running", "cancelling"]);
 const statusText = {queued: "等待执行", running: "正在处理", cancelling: "正在停止",
@@ -116,6 +125,13 @@ function nearBottom(pane) {
     return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
 }
 
+function renderMarkdown(text) {
+    const node = document.createElement("div");
+    node.className = "answer markdown";
+    node.innerHTML = markdown.render(text);
+    return node;
+}
+
 function render(scroll = "near", task = state.task) {
     const pane = $("scroll");
     const near = nearBottom(pane);
@@ -135,7 +151,7 @@ function render(scroll = "near", task = state.task) {
                     copy.textContent = "复制失败，请选择文本复制";
                 }
             };
-            reply.append(element("div", "answer", turn.assistant), copy);
+            reply.append(renderMarkdown(turn.assistant), copy);
             list.append(reply);
         } else {
             list.append(element("div", "outcome", historyStatus[turn.status]));
@@ -145,13 +161,17 @@ function render(scroll = "near", task = state.task) {
         const temp = element("div", "user", task.question);
         temp.dataset.taskId = task.task_id;
         list.append(temp);
-        const text = task.answer ?? (state.preview?.turn === task.turn ? state.preview.text : "");
-        const reply = document.createElement("div");
-        reply.id = "streaming-answer";
-        reply.className = "answer";
-        reply.append(document.createTextNode(text));
-        reply.hidden = !text;
-        list.append(reply);
+        if (task.status === "completed") {
+            list.append(renderMarkdown(task.answer));
+        } else {
+            const text = state.preview?.turn === task.turn ? state.preview.text : "";
+            const reply = document.createElement("div");
+            reply.id = "streaming-answer";
+            reply.className = "answer";
+            reply.append(document.createTextNode(text));
+            reply.hidden = !text;
+            list.append(reply);
+        }
     }
     $("welcome").hidden = Boolean(state.history.length || task || state.incomplete !== null || state.loading || state.error);
     $("messages").replaceChildren(list);
