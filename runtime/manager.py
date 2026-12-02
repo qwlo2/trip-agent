@@ -13,6 +13,7 @@ from agent import GuideAgent
 from client import AsyncTripClient
 from memory.settings_loader import load_config
 from memory.memory_maneger import MemoryManager
+from history_index import HISTORY_PAGE_SIZE
 from runtime.blocking import blocking, wait_finished
 from runtime.events import TaskEvent, TaskEventBuffer
 from runtime.task import TaskKind, TaskRecord, TaskStatus
@@ -275,11 +276,12 @@ class RuntimeManager:
         with self._manage():
             return await blocking(self._directory.list_sessions, **page)
 
-    async def read_messages(self, session_id: str) -> dict:
+    async def read_messages(self, session_id: str, *, limit: int = HISTORY_PAGE_SIZE,
+                            position: int | None = None) -> dict:
         """在读快照前后检查已知故障，查询可与同会话的写入任务并行。"""
         with self._manage():
             self._check_session_health(session_id)
-            snapshot = await blocking(self._directory.read_messages, session_id)
+            snapshot = await blocking(self._directory.read_messages, session_id, limit=limit, position=position)
             self._check_session_health(session_id)
             return snapshot
 

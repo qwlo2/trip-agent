@@ -89,7 +89,7 @@ Swagger UI 位于 `http://127.0.0.1:8000/docs`。
 | GET | `/health` | Runtime 正在接收操作时返回 200，否则 503；此检查不访问上游服务 |
 | POST | `/sessions` | 传入 `name`，返回 201 和会话 ID |
 | GET | `/sessions?limit=25&offset=0` | 分页查询未归档会话，limit 最大 100 |
-| GET | `/sessions/{id}/messages` | 按 Turn 顺序读取完整聊天历史 |
+| GET | `/sessions/{id}/messages` | 分页读取已结束的聊天轮次 |
 | POST | `/sessions/{id}/open` | 记录打开次数 |
 | PATCH | `/sessions/{id}` | 传入布尔值 `archived`，返回 `changed`；未变化或不存在均为 false |
 | DELETE | `/sessions/{id}` | 删除成功返回 204 |
@@ -110,17 +110,20 @@ curl -N -H 'Last-Event-ID: 10' "$base/tasks/$TID/events"
 curl -X POST "$base/tasks/$TID/cancel"
 ```
 
-查询示例：`curl -sS "$base/sessions/$SID/messages"`。响应只包含会话 ID、已结束且有用户问题的轮次以及未闭合轮次编号。
+查询示例：`curl -sS "$base/sessions/$SID/messages?limit=20"`。默认返回最新 20 条问答，`limit` 范围为 1–100，页内按日志顺序排列。
+将返回的 `next_position` 作为下一次请求的 `position` 即可读取更早一页。它是索引记录的排他上界，null 表示已到首页。
 
 ```json
-{"session_id":"abc","turns":[{"turn":1,"status":"completed","user":"杭州有哪些景点？","assistant":"推荐西湖。"}],"incomplete_turn":null}
+{"session_id":"abc","turns":[{"turn":1,"status":"completed","user":"杭州有哪些景点？","assistant":"推荐西湖。"}],"incomplete_turn":null,"next_position":null}
 ```
 
 `completed` 展示最终回答；`error`、`cancelled`、`max_steps` 保留原始问题，`assistant` 为 null。
 `incomplete_turn` 是日志末尾尚未闭合的 Turn 编号，闭合时为 null。该接口用于恢复聊天记录；
 异常退出后开放轮次也可能没有活动 Task。查询不会恢复任务、加载 Agent、重放 Surface 或增加打开次数。
 
-每次查询按打开文件时的大小全量读取 JSONL，只处理以换行结束的记录，不修复末行。
+首次查询按打开文件时的大小扫描 JSONL，在同目录的 `turns.idx` 中记录每条可展示问答的两个字节偏移。
+后续只验证最后一个已索引轮次之后的完整日志行，按本页偏移读取消息。`incomplete_turn` 始终反映本次快照的尾部。
+本阶段假设已有索引完好，尚未实现索引校验和损坏恢复。网页当前只加载最新一页。
 因此 Compact 后仍可查看原始问答。并发写入时，完整行可见、文件 fsync、SQLite 水位提交和任务终态发布
 可能发生在不同时刻；响应只反映这次读取的日志范围，不提供跨资源的原子快照。
 

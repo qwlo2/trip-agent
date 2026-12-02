@@ -15,6 +15,7 @@ from pydantic import AfterValidator, BaseModel, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agent import SYSTEM_PROMPT
+from history_index import HISTORY_PAGE_SIZE
 from runtime.blocking import blocking, wait_finished
 from runtime.events import InvalidEventCursor
 from runtime.manager import (RuntimeManager, RuntimeNotAccepting, RuntimeState, SessionBusy,
@@ -135,8 +136,10 @@ async def list_sessions(request: Request, limit: Annotated[int, Query(ge=1, le=1
 
 
 @app.get("/sessions/{session_id}/messages")
-async def read_messages(request: Request, session_id: NonBlank):
-    return await request.app.state.runtime.read_messages(session_id)
+async def read_messages(request: Request, session_id: NonBlank,
+                        limit: Annotated[int, Query(ge=1, le=100)] = HISTORY_PAGE_SIZE,
+                        position: Annotated[int | None, Query(ge=0)] = None):
+    return await request.app.state.runtime.read_messages(session_id, limit=limit, position=position)
 
 
 @app.post("/sessions/{session_id}/open")

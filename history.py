@@ -25,16 +25,21 @@ class TurnEndReason(str, Enum):
     CANCELLED = "cancelled"
 
 
-def decode_history(content: bytes) -> list[dict[str, Any]]:
-    """解析完整 JSONL 行并验证从零开始的连续序号。"""
+def decode_event(line: bytes, expected_seq: int | None = None) -> dict[str, Any]:
+    """解码一条日志；连续扫描时同时检查期望的 seq。"""
     try:
-        records = [json.loads(line) for line in content.splitlines()]
+        record = json.loads(line)
     except ValueError as exc:
         raise SessionIntegrityError(f"日志 JSON 损坏：{exc}") from exc
-    if any(not isinstance(record, dict) or type(record.get("seq")) is not int or record["seq"] != index
-           for index, record in enumerate(records)):
+    if expected_seq is not None and (not isinstance(record, dict) or type(record.get("seq")) is not int
+                                     or record["seq"] != expected_seq):
         raise SessionIntegrityError("History seq 必须从 0 开始连续递增，不能重复或乱序")
-    return records
+    return record
+
+
+def decode_history(content: bytes) -> list[dict[str, Any]]:
+    """解析完整 JSONL 行并验证从零开始的连续序号。"""
+    return [decode_event(line, i) for i, line in enumerate(content.splitlines())]
 
 
 def read_history(path: Path) -> list[dict[str, Any]]:
@@ -178,11 +183,17 @@ def validate_history(events: list[dict[str, Any]], *, allow_incomplete: bool = F
     if (first["type"] != "message" or first["turn"] != 0 or first["message"]["role"] != "system"
             or not isinstance(first["message"].get("content"), str)):
         raise ValueError("缺少有效的 seq=0 系统消息")
+    return validate_events(events[1:], previous_turn=0, allow_incomplete=allow_incomplete)
+
+
+def validate_events(events: list[dict[str, Any]], *, previous_turn: int,
+                    allow_incomplete: bool = False) -> int | None:
+    """从已闭合轮次边界验证后续事件，返回末尾仍开放的轮次。"""
     turn = step = None
-    previous_turn = previous_step = 0
+    previous_step = 0
     pending = set()
     last_role = None
-    for event in events[1:]:
+    for event in events:
         kind, number = event["type"], event["turn"]
         if type(number) is not int or number < 0:
             raise ValueError("无效的 Turn 编号")
@@ -254,33 +265,40 @@ def parse_final_answer(content: str | None) -> tuple[str, set[str]]:
     return answer, set(ids)
 
 
-def project_turns(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """从已验证的原始事件中投影已结束轮次的用户问题和最终回答。"""
-    turns = []
-    for event in events[1:]:
+def turn_message_positions(events: list[dict[str, Any]]):
+    """在已验证的事件中选出每个可展示轮次的用户消息及结果位置。"""
+    for pos, event in enumerate(events):
         kind = event["type"]
         if kind == "turn/start":
-            question = final_content = None
+            user = assistant = None
             started = False
         elif kind == "step/start":
             started = True
         elif kind == "message":
             message = event["message"]
-            role = message["role"]
-            if role == "user" and not started and question is None:
+            if message["role"] == "user" and not started and user is None:
                 content = message.get("content")
                 if isinstance(content, str) and content.strip():
-                    question = content
-            elif role == "assistant":
-                final_content = message.get("content")
-        elif kind == "turn/end":
-            status = event["reason"]
-            answer = None
-            if status == TurnEndReason.COMPLETED:
-                try:
-                    answer, _ = parse_final_answer(final_content)
-                except ValueError as exc:
-                    raise SessionIntegrityError("completed Turn 最终回答格式无效") from exc
-            if question is not None:
-                turns.append({"turn": event["turn"], "status": status, "user": question, "assistant": answer})
-    return turns
+                    user = pos
+            elif message["role"] == "assistant":
+                assistant = pos
+        elif kind == "turn/end" and user is not None:
+            yield user, assistant if event["reason"] == TurnEndReason.COMPLETED else pos
+
+
+def project_message_pair(user: dict, result: dict) -> dict:
+    """将原始问题及其结果事件转换为公开的问答。"""
+    if result["type"] == "turn/end":
+        status, answer = result["reason"], None
+    else:
+        status = TurnEndReason.COMPLETED.value
+        try:
+            answer, _ = parse_final_answer(result["message"].get("content"))
+        except ValueError as exc:
+            raise SessionIntegrityError("completed Turn 最终回答格式无效") from exc
+    return {"turn": user["turn"], "status": status, "user": user["message"]["content"], "assistant": answer}
+
+
+def project_turns(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从已验证的原始事件中投影已结束轮次的用户问题和最终回答。"""
+    return [project_message_pair(events[user], events[result]) for user, result in turn_message_positions(events)]

@@ -83,8 +83,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         captured, release = threading.Event(), self.gate(True)
         read = self.directory.read_messages
 
-        def held(sid):
-            result = read(sid)
+        def held(sid, **page):
+            result = read(sid, **page)
             captured.set()
             self.assertTrue(release.wait(5))
             return result
@@ -111,8 +111,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         captured, release = threading.Event(), self.gate(True)
         read = self.directory.read_messages
 
-        def held(sid):
-            snapshot = read(sid)
+        def held(sid, **page):
+            snapshot = read(sid, **page)
             captured.set()
             self.assertTrue(release.wait(5))
             return snapshot

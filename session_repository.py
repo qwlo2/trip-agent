@@ -1,6 +1,7 @@
 """用 SQLite 管理会话目录，为每个会话加载独立的事件日志和上下文。"""
 
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from typing import Any
@@ -12,7 +13,8 @@ from context_builder import ContextBuilder
 from data_paths import get_data_paths
 from database.sqlite import get_connection, init_database
 from database.stage1_store import Stage1Store, _ADVANCE_PHASE2_SQL
-from history import HistoryStore, project_turns, read_history, validate_history
+from history import HistoryStore
+from history_index import HISTORY_PAGE_SIZE, read_indexed_messages
 from session import Session, SessionIntegrityError
 
 
@@ -38,6 +40,7 @@ class SessionRepository:
         """初始化目录和数据库；加载时显式接收本次使用的客户端。"""
         init_database()
         self.paths = get_data_paths()
+        self._index_lock = threading.Lock()
         self.system_prompt = system_prompt
         self.compact_settings = dict(compact_settings)
 
@@ -78,30 +81,27 @@ class SessionRepository:
                 Stage1Store().record_turn_end(session_id, latest, activity, connection=conn)
         return session
 
-    def read_messages(self, session_id: str) -> dict:
+    def read_messages(self, session_id: str, *, limit: int = HISTORY_PAGE_SIZE, position: int | None = None) -> dict:
         """读取目录指向的日志快照，返回用户可见轮次及开放轮次编号。"""
-        with closing(get_connection()) as conn:
-            row = conn.execute("SELECT event_log_path FROM sessions WHERE session_id=?", (session_id,)).fetchone()
-        if row is None:
-            raise SessionNotFound(session_id)
-        try:
-            path = self.paths.resolve_event_log(session_id, row["event_log_path"])
-        except (ValueError, TypeError) as exc:
-            raise SessionIntegrityError("会话日志路径无效") from exc
-        try:
-            events = read_history(path)
-        except FileNotFoundError as exc:
+        with self._index_lock:
             with closing(get_connection()) as conn:
-                if not conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
-                    raise SessionNotFound(session_id) from exc
-            raise SessionIntegrityError("已登记会话缺少日志") from exc
-        except (NotADirectoryError, IsADirectoryError) as exc:
-            raise SessionIntegrityError("会话日志路径无效") from exc
-        try:
-            incomplete = validate_history(events, allow_incomplete=True)
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            raise SessionIntegrityError("会话历史结构无效") from exc
-        return {"session_id": session_id, "turns": project_turns(events), "incomplete_turn": incomplete}
+                row = conn.execute("SELECT event_log_path FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if row is None:
+                raise SessionNotFound(session_id)
+            try:
+                path = self.paths.resolve_event_log(session_id, row["event_log_path"])
+            except (ValueError, TypeError) as exc:
+                raise SessionIntegrityError("会话日志路径无效") from exc
+            try:
+                page = read_indexed_messages(path, limit=limit, position=position)
+            except FileNotFoundError as exc:
+                with closing(get_connection()) as conn:
+                    if not conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
+                        raise SessionNotFound(session_id) from exc
+                raise SessionIntegrityError("已登记会话缺少日志") from exc
+            except (NotADirectoryError, IsADirectoryError) as exc:
+                raise SessionIntegrityError("会话日志路径无效") from exc
+            return {"session_id": session_id, **page}
 
     def list_sessions(self, limit: int = SESSION_PAGE_SIZE, offset: int = 0) -> list[dict[str, Any]]:
         """按使用次数降序返回未归档会话。
@@ -142,46 +142,48 @@ class SessionRepository:
         已进入全局记忆的内容留待下一次 Phase 2 筛选淘汰；相关输入版本会推进。
         目录提交成功后才移除日志，清理失败单独报告。
         """
-        commit_error = None
-        with closing(get_connection()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                """
-                SELECT sessions.event_log_path, outputs.allow_global, outputs.rollout_summary
-                FROM sessions
-                LEFT JOIN stage1_outputs AS outputs USING (session_id)
-                WHERE sessions.session_id = ?
-                """,
-                (session_id,),
-            ).fetchone()
-            if row is None:
-                return False
-            path = self.paths.resolve_event_log(session_id, row["event_log_path"])
-            conn.execute(
-                "DELETE FROM memory_jobs WHERE kind = 'stage1' AND job_key = ?",
-                (session_id,),
-            )
-            conn.execute("DELETE FROM stage1_outputs WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            if row["allow_global"] and row["rollout_summary"]:
-                conn.execute(_ADVANCE_PHASE2_SQL, (int(time.time()),))
-            try:
-                conn.commit()
-            except sqlite3.Error as exc:
-                commit_error = exc
-        if commit_error is not None:
-            try:
-                with closing(get_connection()) as conn:
-                    exists = conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone()
-            except sqlite3.Error as exc:
-                raise SessionIntegrityError("无法确认会话删除事务结果") from exc
-            if exists:
-                raise commit_error
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            raise LogCleanupError(f"数据库已删除会话，日志清理失败：{path}") from exc
-        return True
+        with self._index_lock:
+            commit_error = None
+            with closing(get_connection()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """
+                    SELECT sessions.event_log_path, outputs.allow_global, outputs.rollout_summary
+                    FROM sessions
+                    LEFT JOIN stage1_outputs AS outputs USING (session_id)
+                    WHERE sessions.session_id = ?
+                    """,
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                path = self.paths.resolve_event_log(session_id, row["event_log_path"])
+                conn.execute(
+                    "DELETE FROM memory_jobs WHERE kind = 'stage1' AND job_key = ?",
+                    (session_id,),
+                )
+                conn.execute("DELETE FROM stage1_outputs WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+                if row["allow_global"] and row["rollout_summary"]:
+                    conn.execute(_ADVANCE_PHASE2_SQL, (int(time.time()),))
+                try:
+                    conn.commit()
+                except sqlite3.Error as exc:
+                    commit_error = exc
+            if commit_error is not None:
+                try:
+                    with closing(get_connection()) as conn:
+                        exists = conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                except sqlite3.Error as exc:
+                    raise SessionIntegrityError("无法确认会话删除事务结果") from exc
+                if exists:
+                    raise commit_error
+            for file in (path, path.with_name("turns.idx")):
+                try:
+                    file.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise LogCleanupError(f"数据库已删除会话，日志清理失败：{file}") from exc
+            return True
 
     def create(self, name: str) -> str:
         """先建立独有的日志，再发布目录记录；提交不确定时保留已有记录的文件。"""

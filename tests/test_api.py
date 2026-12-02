@@ -110,7 +110,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.rt, "_get_or_open", side_effect=AssertionError("不应加载 Agent")):
             result = await self.http.get(url)
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json(), {"session_id": sid, "turns": [], "incomplete_turn": None})
+        self.assertEqual(result.json(), {"session_id": sid, "turns": [], "incomplete_turn": None, "next_position": None})
         self.assertEqual(metadata(), before)
         first = await self.submit(sid)
         await asyncio.wait_for(self.rt.wait(first), 5)
@@ -127,11 +127,18 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 5)
         before = metadata()
         result = await self.http.get(url)
-        self.assertEqual(result.json(), {"session_id": sid, "turns": expected, "incomplete_turn": 2})
+        self.assertEqual(result.json(), {"session_id": sid, "turns": expected, "incomplete_turn": 2, "next_position": None})
         self.assertEqual(metadata(), before)
         self.release.set()
         self.assertEqual((await asyncio.wait_for(self.rt.wait(second), 5))["answer"], "第二轮")
         self.assertEqual((await self.http.get(url)).json()["turns"][-1]["assistant"], "第二轮")
+
+        latest = (await self.http.get(url, params={"limit": 1})).json()
+        self.assertEqual(([t["turn"] for t in latest["turns"]], latest["next_position"]), ([2], 1))
+        earlier = (await self.http.get(url, params={"position": latest["next_position"]})).json()
+        self.assertEqual((earlier["turns"], earlier["next_position"]), (expected, None))
+        for params in ({"limit": 0}, {"limit": 101}, {"position": -1}):
+            self.assertEqual((await self.http.get(url, params=params)).status_code, 422)
 
     async def test_message_history_error_boundaries(self):
         sid = await self.create()

@@ -68,6 +68,11 @@ memmory
         从event-log中读取原始事件，复用history的读取逻辑和信息校验，然后将其转换为聊天记录（question和assaint-answer），并转换为ui界面需要的格式即可
         （暂时全量读取，后面进行分页，倾向去提供文件存储turn索引（turn-strt/end）获取question和assaint-answer，对于索引文件的缺失，通过最后turn-strt/end来到event-log，如果不是文件末尾，则向后扫描进行校验）
 
+        建立索引文件（16 字节定长索引），记录user/assistint的起始位置（json每条记录最后都有r/n，因此不用记录结束位置），对于cancled/exception等记录的时tuen-end位置；
+        读取时，前端只需要返回position和limit，就可以直接读取
+        写入采用惰性写入，在每次查询时进行补充写入，只需要根据索引文件的最后一条记录跳转到event-log文件，向后扫描即可
+        校验索引文件，
+
     项目围绕五条主线：
         上下文构建，记忆提取，信息检索，任务取消，故障恢复
 
