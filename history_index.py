@@ -13,9 +13,14 @@ TURN_INDEX = struct.Struct("<QQ")
 HISTORY_PAGE_SIZE = 20
 
 
-def validate_index(source: BinaryIO, index: BinaryIO, snapshot_end: int) -> None:
-    """索引完整性校验，具体策略将在下一阶段实现。"""
-    pass
+def validate_index(index: BinaryIO) -> None:
+    """截断索引末尾不完整的定长记录。"""
+    size = os.fstat(index.fileno()).st_size
+    remainder = size % TURN_INDEX.size
+    if remainder:
+        index.truncate(size - remainder)
+        index.flush()
+        os.fsync(index.fileno())
 
 
 def _read_event(source: BinaryIO, snapshot_end: int, expected_seq: int | None = None) -> dict | None:
@@ -77,7 +82,7 @@ def read_indexed_messages(path: Path, *, limit: int, position: int | None = None
     with path.open("rb") as source:
         snapshot_end = os.fstat(source.fileno()).st_size
         with path.with_name("turns.idx").open("a+b") as index:
-            validate_index(source, index, snapshot_end)
+            validate_index(index)
             count = os.fstat(index.fileno()).st_size // TURN_INDEX.size
             try:
                 records, incomplete = _scan_tail(source, index, snapshot_end, count)

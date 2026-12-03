@@ -7,10 +7,11 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import DEFAULT, Mock, patch
 
 from data_paths import get_data_paths
 from history import SessionIntegrityError, decode_event, project_turns
+from history_index import TURN_INDEX, validate_index
 from session_repository import SessionNotFound, SessionRepository
 from test_history import CALL, RESULT, event, message
 
@@ -48,12 +49,10 @@ class HistoryIndexTests(unittest.TestCase):
                     event("step/start", step=2), message("assistant", "格式错误", step=2),
                     event("step/end", step=2), event("step/start", step=3), final,
                     event("step/end", step=3), event("turn/end", reason="completed"))
-        def move_cursors(source, index, snapshot_end):
-            self.assertEqual(snapshot_end, self.path.stat().st_size)
-            source.seek(snapshot_end)
-            index.seek(0)
+        def move_cursor(index):
+            index.seek(TURN_INDEX.size)
 
-        with patch("history_index.validate_index", side_effect=move_cursors) as validate:
+        with patch("history_index.validate_index", side_effect=move_cursor) as validate:
             self.assertEqual(self.page()["turns"], project_turns(self.events))
             validate.assert_called_once()
         raw = self.path.read_bytes()
@@ -98,7 +97,7 @@ class HistoryIndexTests(unittest.TestCase):
         def add_turn(n):
             self.append(event("turn/start", n), message("user", "问题", n), event("turn/end", n, reason="error"))
         add_turn(1)
-        with patch("history_index.validate_index", side_effect=lambda *args: add_turn(2)):
+        with patch("history_index.validate_index", side_effect=lambda index: add_turn(2)):
             self.assertEqual(len(self.page()["turns"]), 1)
         with patch("history_index.decode_event", wraps=decode_event) as decode:
             self.assertEqual(self.page(limit=1)["turns"][0]["turn"], 2)
@@ -142,7 +141,7 @@ class HistoryIndexTests(unittest.TestCase):
     def test_delete_waits_for_history_reader(self):
         entered, release, deleting = threading.Event(), threading.Event(), threading.Event()
 
-        def hold(*args):
+        def hold(index):
             entered.set()
             self.assertTrue(release.wait(5))
 
@@ -164,3 +163,82 @@ class HistoryIndexTests(unittest.TestCase):
         with self.assertRaises(SessionNotFound):
             self.page()
         self.assertFalse(self.index.exists())
+
+    def test_validate_only_truncates_partial_record(self):
+        prefix = TURN_INDEX.pack(18, 90)
+        for content in (b"", prefix):
+            self.index.write_bytes(content)
+            with self.index.open("a+b") as index, patch.object(index, "truncate") as truncate, \
+                    patch.object(index, "flush") as flush, patch("history_index.os.fsync") as sync:
+                validate_index(index)
+                truncate.assert_not_called()
+                flush.assert_not_called()
+                sync.assert_not_called()
+            self.assertEqual(self.index.read_bytes(), content)
+
+        for length in range(1, TURN_INDEX.size):
+            with self.subTest(length=length):
+                self.index.write_bytes(prefix + bytes(length))
+                with self.index.open("a+b") as index, patch("history_index.os.fsync", wraps=os.fsync) as sync:
+                    validate_index(index)
+                    sync.assert_called_once_with(index.fileno())
+                self.assertEqual(self.index.read_bytes(), prefix)
+
+    def test_failed_append_recovers_from_visible_bytes(self):
+        for turn in range(1, 4):
+            self.append(event("turn/start", turn), message("user", "问题", turn),
+                        event("turn/end", turn, reason="cancelled"))
+        expected_page = self.page()
+        expected_index = self.index.read_bytes()
+        original_log = self.path.read_bytes()
+
+        for failure in ("partial_write", "flush", "fsync"):
+            with self.subTest(failure=failure):
+                self.index.write_bytes(b"")
+
+                def inject(index):
+                    validate_index(index)
+                    # 空索引构建时只有分页会读索引，故障之后不能进入该步骤。
+                    index.read = Mock(side_effect=AssertionError("追加失败后读取分页"))
+                    if failure == "partial_write":
+                        write = index.write
+
+                        def partial_write(data):
+                            write(data[:TURN_INDEX.size + 3])
+                            raise OSError(failure)
+
+                        index.write = partial_write
+                    elif failure == "flush":
+                        index.flush = Mock(wraps=index.flush, side_effect=[OSError(failure), DEFAULT])
+
+                with patch("history_index.validate_index", side_effect=inject), \
+                        patch("history_index.os.fsync", wraps=os.fsync,
+                              side_effect=OSError("fsync") if failure == "fsync" else None), \
+                        self.assertRaisesRegex(OSError, failure):
+                    self.page()
+
+                visible = self.index.read_bytes()
+                if failure == "partial_write":
+                    self.assertEqual(visible, expected_index[:TURN_INDEX.size + 3])
+                elif failure == "fsync":
+                    self.assertEqual(visible, expected_index)
+                self.assertEqual(self.page(), expected_page)
+                self.assertEqual(self.index.read_bytes(), expected_index)
+                self.assertEqual(self.page(), expected_page)
+                self.assertEqual(self.index.read_bytes(), expected_index)
+                self.assertEqual(self.path.read_bytes(), original_log)
+
+    def test_truncate_failure_stops_before_tail_scan(self):
+        self.append(event("turn/start"), message("user", "问题"), event("turn/end", reason="error"))
+        self.index.write_bytes(b"tail")
+
+        def inject(index):
+            index.truncate = Mock(side_effect=OSError("truncate"))
+            validate_index(index)
+
+        with patch("history_index.validate_index", side_effect=inject), patch("history_index._scan_tail") as scan:
+            with self.assertRaisesRegex(OSError, "truncate"):
+                self.page()
+            scan.assert_not_called()
+        self.assertEqual(self.index.read_bytes(), b"tail")
+        self.assertEqual(self.page()["turns"], project_turns(self.events))
