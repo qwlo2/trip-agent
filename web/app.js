@@ -18,7 +18,7 @@ const historyStatus = {cancelled: "已停止", error: "回答失败", max_steps:
 const storageKey = "trip-agent.lastSession";
 const state = {
     sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false, sessionAction: null,
-    sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null,
+    sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null, reasoning: null,
     nextPosition: null, olderRequest: null,
     version: 0, loading: false, submitting: false, stopping: false,
     phase: "", error: "", retry: "", title: "新聊天"
@@ -241,6 +241,21 @@ function renderTurn(list, turn) {
     }
 }
 
+function reasoningPanel(reasoning) {
+    const panel = document.createElement("details");
+    panel.id = "streaming-reasoning";
+    panel.open = reasoning.expanded;
+    panel.ontoggle = () => {
+        if (panel === $("streaming-reasoning")) reasoning.expanded = panel.open;
+    };
+    const summary = element("summary", "", reasoning.incomplete ? "思考过程（部分思考内容缺失）" : "思考过程");
+    const body = document.createElement("div");
+    body.className = "reasoning-text";
+    body.append(document.createTextNode(reasoning.text));
+    panel.append(summary, body);
+    return panel;
+}
+
 function render(scroll = "near", task = state.task) {
     const pane = $("scroll");
     const near = nearBottom(pane);
@@ -253,6 +268,9 @@ function render(scroll = "near", task = state.task) {
         if (task.status === "completed") {
             list.append(renderMarkdown(task.answer));
         } else {
+            if (state.reasoning?.text && state.reasoning.turn === task.turn) {
+                list.append(reasoningPanel(state.reasoning));
+            }
             const text = state.preview?.turn === task.turn ? state.preview.text : "";
             const reply = document.createElement("div");
             reply.id = "streaming-answer";
@@ -283,9 +301,15 @@ function clearPreview() {
     }
 }
 
+function clearTurnPreview() {
+    clearPreview();
+    state.reasoning = null;
+    $("streaming-reasoning")?.remove();
+}
+
 function resetView(id, title) {
     closeStream();
-    clearPreview();
+    clearTurnPreview();
     state.version++;
     invalidateOlderRequest();
     state.nextPosition = null;
@@ -378,7 +402,7 @@ function phaseFor(task) {
 async function finish(v, snapshot) {
     invalidateOlderRequest();
     closeStream();
-    clearPreview();
+    clearTurnPreview();
     state.task = null;
     state.loading = true;
     state.stopping = false;
@@ -421,7 +445,7 @@ async function confirmTask(v, id, subscribe) {
 
 function watch(v, id) {
     closeStream();
-    clearPreview();
+    clearTurnPreview();
     let parser = null;
     const source = new EventSource(taskUrl(id) + "/events?after=0");
     state.source = source;
@@ -434,6 +458,12 @@ function watch(v, id) {
             if (type === "stream/gap") {
                 parser = null;
                 clearPreview();
+                if (state.task.kind === "turn") {
+                    state.reasoning ??= {turn: state.task.turn, text: "", expanded: true};
+                    state.reasoning.incomplete = true;
+                    const panel = $("streaming-reasoning");
+                    if (panel) panel.firstChild.textContent = "思考过程（部分思考内容缺失）";
+                }
             }
             if (state.task.status === "cancelling") return;
             if (type === "step/start" || type === "llm/start") {
@@ -458,6 +488,23 @@ function watch(v, id) {
             controls();
         });
     }
+    source.addEventListener("llm/reasoning_delta", event => {
+        if (!current() || !parser || state.task.status === "cancelling") return;
+        const {turn, step, delta} = JSON.parse(event.data);
+        if (!delta || turn !== state.preview.turn || step !== state.preview.step) return;
+        const pane = $("scroll");
+        const near = nearBottom(pane);
+        const reasoning = state.reasoning ??= {turn, text: "", expanded: true, incomplete: false};
+        reasoning.turn ??= turn; // 重放开头的缺口可能早于首次获知轮次。
+        let panel = $("streaming-reasoning");
+        if (!panel) {
+            panel = reasoningPanel(reasoning);
+            $("streaming-answer").before(panel);
+        }
+        reasoning.text += delta;
+        panel.lastElementChild.firstChild.appendData(delta);
+        if (near) pane.scrollTop = pane.scrollHeight;
+    });
     source.addEventListener("llm/content_delta", event => {
         if (!current() || !parser || state.task.status === "cancelling") return;
         const {turn, step, delta} = JSON.parse(event.data);
@@ -522,7 +569,7 @@ async function refresh() {
     const v = ++state.version;
     invalidateOlderRequest();
     closeStream();
-    clearPreview();
+    clearTurnPreview();
     state.stopping = false;
     state.loading = true;
     state.error = state.phase = state.retry = "";

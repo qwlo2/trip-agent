@@ -35,7 +35,7 @@ class TaskEventBuffer:
 
     def publish(self, event_type: str, data: dict[str, Any]) -> None:
         """同步发布；大块正文分片，终态快照与普通事件使用不同的字节预算。"""
-        if event_type == "llm/content_delta":
+        if event_type in {"llm/content_delta", "llm/reasoning_delta"}:
             delta = data["delta"]
             for start in range(0, len(delta), 8192):
                 self._append(event_type, {**data, "delta": delta[start:start + 8192]})

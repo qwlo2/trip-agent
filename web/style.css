@@ -58,6 +58,9 @@ h1 { font: 550 clamp(29px,4vw,46px)/1.3 "Songti SC","Noto Serif CJK SC",serif; l
 #messages:not(:empty) { padding-block: 28px; }
 .user,.answer { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
 .user { justify-self: end; max-width: 84%; padding: 9px 16px; border-radius: 16px 16px 4px 16px; background: #eaece6; }
+#streaming-reasoning { color: var(--muted); font-size: .9rem; }
+#streaming-reasoning summary { cursor: pointer; }
+.reasoning-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
 .answer { color: #242f29; }
 .answer.markdown { white-space: normal; min-width: 0; line-height: 1.75; }
 .markdown :is(h1,h2,h3,h4,h5,h6) { margin: 1em 0 .35em; font-family: inherit; font-weight: 650; line-height: 1.4; letter-spacing: normal; }

@@ -106,6 +106,7 @@ class GuideAgent:
                 publish("llm/start")
                 response = await self.client.ask_stream(
                     messages, tools=tools, response_format=response_format, max_tokens=session.compact.max_output_tokens,
+                    on_reasoning_delta=(lambda delta: publish("llm/reasoning_delta", delta=delta)) if emit is not None else None,
                     on_delta=(lambda delta: publish("llm/content_delta", delta=delta)) if emit is not None else None,
                 )
                 choice = response.choices[0]

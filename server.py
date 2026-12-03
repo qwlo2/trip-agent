@@ -113,7 +113,7 @@ async def local_request(request: Request, call_next):
 
 
 # 后添加的中间件先执行，同源比较只使用已通过校验的 Host。
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"], www_redirect=False)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost","192.168.137.128"], www_redirect=False)
 
 
 @app.get("/health")

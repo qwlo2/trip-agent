@@ -92,18 +92,24 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         gate = asyncio.Event()
         usage = dict(prompt_tokens=2, completion_tokens=1, total_tokens=3)
         seen = []
+        thoughts = []
         a = asyncio.create_task(self.setup_stream("a", [
-            chunk(dict(role="assistant", content="start"), usage=usage), gate, chunk(dict(content="end"), "stop")
-        ], on_delta=seen.append))
+            chunk(dict(role="assistant", content="start", reasoning_content="甲"), usage=usage), gate,
+            chunk(dict(reasoning_content="")), chunk(dict(content="end", reasoning_content="乙"), "stop")
+        ], on_delta=seen.append, on_reasoning_delta=thoughts.append))
         try:
             await asyncio.wait_for(self.bodies["a"].entered.wait(), 4)
             b = await self.setup_stream("b", [chunk(dict(role="assistant", content="other"), "stop")])
             self.assertIsNone(b.usage)
             self.assertEqual(b.choices[0].message.content, "other")
             self.assertEqual(seen, ["start"])
+            self.assertEqual(thoughts, ["甲"])
         finally:
             gate.set()
             result = await asyncio.wait_for(a, 4)
+        self.assertEqual(result.choices[0].message.reasoning_content, "甲乙")
+        self.assertEqual(thoughts, ["甲", "乙"])
+        self.assertEqual(seen, ["start", "end"])
         self.assertEqual(result.choices[0].message.content, "startend")
         self.assertEqual(result.usage.total_tokens, 3)
 
@@ -115,6 +121,10 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "callback"):
             await self.setup_stream("a", [chunk(dict(role="assistant", content="x"), "stop")],
                                     on_delta=Mock(side_effect=RuntimeError("callback")))
+        self.assertTrue(self.bodies["a"].closed)
+        with self.assertRaisesRegex(RuntimeError, "reasoning callback"):
+            await self.setup_stream("a", [chunk(dict(role="assistant", reasoning_content="x"))],
+                                    on_reasoning_delta=Mock(side_effect=RuntimeError("reasoning callback")))
         self.assertTrue(self.bodies["a"].closed)
         with self.assertRaises(httpx.ReadError):
             await self.setup_stream("a", [chunk(dict(role="assistant")), httpx.ReadError("broken")])

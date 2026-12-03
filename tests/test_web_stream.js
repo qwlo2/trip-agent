@@ -22,7 +22,16 @@ class Element {
     getBoundingClientRect() { return {top: 0}; }
     prepend(fragment) { this.children.unshift(...fragment.children); }
     append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(fragment) { this.children = fragment.children; }
+    replaceChildren(fragment) {
+        this.children = fragment.children;
+        for (const node of this.children) node.parent = this;
+    }
+    before(node) {
+        node.parent = this.parent;
+        this.parent.children.splice(this.parent.children.indexOf(this), 0, node);
+    }
+    remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); }
+    get lastElementChild() { return this.children.at(-1); }
     get firstChild() { return this.children[0]; }
     setAttribute() {}
 }
@@ -56,7 +65,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
         EventSource,
         document: {
             body: new Element(), addEventListener() {},
-            getElementById: id => id === "streaming-answer" ? reply() : elements.get(id),
+            getElementById: id => elements.get(id) ?? messages().find(node => node.id === id),
             createElement: () => new Element(), createDocumentFragment: () => new Element(),
             createTextNode: data => ({data, appendData(text) { this.data += text; }}),
         },
@@ -86,7 +95,9 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
         emit(type, {turn: 5, step: n});
     };
     const delta = (text, n = 1) => emit("llm/content_delta", {turn: 5, step: n, delta: text});
-    return {ctx, elements, model, routes, streams, messages, reply, emit, step, delta,
+    const think = (delta, step = 1) => emit("llm/reasoning_delta", {turn: 5, step, delta});
+    const panel = () => messages().find(node => node.id === "streaming-reasoning");
+    return {ctx, elements, model, routes, streams, messages, reply, emit, step, delta, think, panel,
         text: () => reply()?.firstChild.data, state: vm.runInContext("state", ctx)};
 }
 
@@ -122,6 +133,46 @@ test("只增量写入当前 Text，保留历史节点及阅读位置", async t =
     p.emit("step/end");
     p.delta("忽略");
     assert.equal(p.text(), "杭州推荐<b>西湖</b>");
+});
+
+test("跨 Step 纯文本推理、折叠、缺口及重放", async () => {
+    const p = await page();
+    p.emit("stream/gap");
+    p.think("忽略");
+    p.step(1); p.think("");
+    assert.equal(p.panel(), undefined);
+    p.think("<b>甲</b>");
+    const panel = p.panel(), node = panel.lastElementChild.firstChild;
+    assert.equal(panel.open, true);
+    assert.match(panel.firstChild.textContent, /部分思考内容缺失/);
+    panel.open = false;
+    panel.ontoggle();
+    p.emit("llm/end", {finish_reason: "tool_calls"});
+    p.think("迟到");
+    p.emit("tool/start"); p.emit("tool/end");
+    p.step(2, "step/start"); p.step(2);
+    p.think("过期", 1); p.think("乙", 2); p.delta('{"answer":"正文', 2);
+    assert.equal(p.panel(), panel);
+    assert.equal(p.panel().lastElementChild.firstChild, node);
+    assert.equal(node.data, "<b>甲</b>乙");
+    assert.equal(panel.open, false);
+    assert.equal(p.text(), "正文");
+    p.ctx.render();
+    assert.equal(p.panel().open, false);
+    assert.equal(p.panel().lastElementChild.firstChild.data, node.data);
+    p.emit("stream/gap"); p.think("忽略", 2);
+    assert.equal(p.state.reasoning.text, node.data);
+    const old = p.state.source;
+    await p.ctx.refresh();
+    assert.equal(p.panel(), undefined);
+    p.step(1); p.think("重放");
+    old.emit("llm/reasoning_delta", {turn: 5, step: 1, delta: "迟到"});
+    p.emit("task/cancelling"); p.think("忽略");
+    assert.equal(p.state.reasoning.text, "重放");
+    p.emit("task/end", {...p.model.task, status: "completed", answer: "完成"});
+    assert.equal(p.state.reasoning, null);
+    assert.equal(p.panel(), undefined);
+    await settled();
 });
 
 test("工具、格式纠正、事件缺口与 Step 归属", async () => {
@@ -227,6 +278,7 @@ for (const status of ["failed", "cancelled", "evicted"]) {
     test(status + " 清理未提交预览并重新读取历史", async () => {
         const p = await page();
         p.step(1); p.delta('{"answer":"未提交');
+        p.think("部分");
         if (status === "evicted") {
             p.model.history = [finalTurn];
             p.routes.set("/tasks/task", () => response({}, 404));
@@ -238,6 +290,8 @@ for (const status of ["failed", "cancelled", "evicted"]) {
         await settled();
         assert.equal(p.reply(), undefined);
         assert.equal(p.state.task, null);
+        assert.equal(p.state.reasoning, null);
+        assert.equal(p.panel(), undefined);
         assert.equal(p.state.preview, null);
         assert.equal(p.messages().length, 2);
         if (status === "failed") {
@@ -342,6 +396,8 @@ test("旧页逐页前插，保留流式及历史节点，按响应时的阅读�
     await older.onclick();
     assert.equal(p.state.nextPosition, 3);
     p.step(1); p.delta('{"answer":"流式');
+    p.think("分页前");
+    const reasoningNode = p.panel().lastElementChild.firstChild;
     const source = p.state.source, preview = p.state.preview, node = p.reply();
     const anchor = p.messages()[0], reply = p.messages()[1], pane = p.elements.get("scroll");
     anchor.getBoundingClientRect = () => ({
@@ -362,6 +418,9 @@ test("旧页逐页前插，保留流式及历史节点，按响应时的阅读�
     assert.equal(render.mock.callCount(), 3);
     assert.equal(p.messages()[7], reply);
     assert.equal(p.reply(), node);
+    p.think("后");
+    assert.equal(p.panel().lastElementChild.firstChild, reasoningNode);
+    assert.equal(reasoningNode.data, "分页前后");
     assert.equal(p.state.preview, preview);
     assert.equal(p.state.source, source);
     assert.equal(p.streams.length, 1);
@@ -456,6 +515,8 @@ test("会话菜单独立操作，重命名保留聊天节点与连接", async ()
         return response({name: "保存的名称", session_id: "a"});
     });
     const version = p.state.version, source = p.state.source, node = p.reply();
+    p.step(1); p.think("改名前");
+    const reasoning = p.panel();
     const [, toggle, actions] = rows()[0].children;
     toggle.onclick();
     assert.equal(actions.hidden, false);
@@ -473,6 +534,9 @@ test("会话菜单独立操作，重命名保留聊天节点与连接", async ()
     p.ctx.prompt = () => "新 B";
     p.routes.set("/sessions/b/name", () => response({name: "新 B"}));
     await rows()[1].children[2].firstChild.onclick();
+    p.think("后");
+    assert.equal(p.panel(), reasoning);
+    assert.equal(reasoning.lastElementChild.firstChild.data, "改名前后");
     assert.equal(p.state.title, "保存的名称");
     assert.equal(p.state.source, source);
     assert.equal(p.reply(), node);
@@ -502,6 +566,8 @@ test("删除其他会话重置目录游标，管理期间继续接收 SSE", asyn
     for (const id of ["more", "new-chat", "reload", "send"]) assert.ok(p.elements.get(id).disabled);
     assert.equal(p.elements.get("stop").disabled, false);
     p.elements.get("question").value = "草稿";
+    p.think("删除中");
+    const reasoning = p.panel();
     p.delta('{"answer":"继续生成');
     release(response(null, 204));
     await pending;
@@ -511,6 +577,9 @@ test("删除其他会话重置目录游标，管理期间继续接收 SSE", asyn
     assert.equal(p.reply(), node);
     assert.equal(p.state.history, history);
     assert.equal(p.state.source, source);
+    p.think("继续");
+    assert.equal(p.panel(), reasoning);
+    assert.equal(reasoning.lastElementChild.firstChild.data, "删除中继续");
     assert.equal(p.text(), "继续生成");
     assert.equal(p.elements.get("question").value, "草稿");
     assert.equal(p.state.sessionAction, null);

@@ -149,6 +149,7 @@ class AsyncTripClient:
         tool_choice: str | dict[str, Any] = "auto", temperature: float | None = None,
         max_tokens: int | None = None, response_format: dict[str, Any] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_reasoning_delta: Callable[[str], None] | None = None,
     ) -> ChatCompletion:
         """逐块发布正文，流结束且结构完整后才返回可提交的 Assistant 消息。"""
         options = self._request(messages, tools, tool_choice=tool_choice, temperature=temperature,
@@ -179,6 +180,8 @@ class AsyncTripClient:
                     thought = getattr(delta, "reasoning_content", None)
                     if thought is not None:
                         reasoning.append(thought)
+                        if thought and on_reasoning_delta is not None:
+                            on_reasoning_delta(thought)
                     for part in delta.tool_calls or []:
                         if part.index < 0:
                             raise ValueError("工具调用序号无效")

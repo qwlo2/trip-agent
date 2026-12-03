@@ -139,6 +139,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         error = self.runtime._tasks[snapshot["task_id"]].task.exception()
         self.assertIn(internal_detail, f"{type(error).__name__}: {error}")
 
+    async def test_reasoning_events_across_tool_step(self):
+        rt = await self.setup_runtime()
+        replies = iter([response(None, calls=[tool_call("one", "lookup")], finish="tool_calls"), completion("完成")])
+
+        async def model(*args, on_reasoning_delta, on_delta, **kwargs):
+            reply = next(replies)
+            on_reasoning_delta("分析")
+            if reply.choices[0].message.content:
+                on_delta(reply.choices[0].message.content)
+            return reply
+
+        self.client.ask_stream.side_effect = model
+        with patch.object(ToolExecutor, "call_tool_async", return_value="ok"):
+            key = rt.submit(self.a, "问题")
+            self.assertEqual((await self.wait_task(key))["answer"], "完成")
+        events = [e async for e in rt.events(key)]
+        selected = [e for e in events if e.type in {"llm/reasoning_delta", "llm/content_delta", "tool/start", "tool/end"}]
+        self.assertEqual([e.type for e in selected], ["llm/reasoning_delta", "tool/start", "tool/end",
+                                                      "llm/reasoning_delta", "llm/content_delta"])
+        self.assertEqual([e.data for e in selected if e.type == "llm/reasoning_delta"],
+                         [{"turn": 1, "step": step, "delta": "分析"} for step in (1, 2)])
+        self.assertFalse(any(e["type"] == "llm/reasoning_delta" for e in self.events(self.a)))
+
     async def test_tool_failure_public_snapshots_and_internal_logs(self):
         rt = await self.setup_runtime()
         secret = "fictional-private-tool-response-247"
