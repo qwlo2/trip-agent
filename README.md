@@ -47,7 +47,7 @@ VS Code 的默认 Python 解释器已配置为 `.venv/bin/python`。若仍提示
 .venv/bin/python main.py
 ```
 
-启动时每页展示最多 25 个未归档会话，按打开次数降序排列。
+启动时每页展示最多 25 个未归档会话，按打开次数降序排列。网页侧边栏的「···」可重命名会话或确认删除会话及聊天记录。会话被占用时，需等任务结束后再操作。
 输入编号打开会话，输入 `0` 新建，使用 `n` 和 `p` 翻页。
 使用 `/cancel <task_id>` 请求取消前台问答或独立压缩，使用 `/wait <task_id>` 等待最终结果。
 清理期间状态为 `cancelling`，Session 保持独占。正常取消后为 `cancelled`，已提交的历史会保留。
@@ -92,6 +92,7 @@ Swagger UI 位于 `http://127.0.0.1:8000/docs`。
 | GET | `/sessions/{id}/messages` | 分页读取已结束的聊天轮次 |
 | POST | `/sessions/{id}/open` | 记录打开次数 |
 | PATCH | `/sessions/{id}` | 传入布尔值 `archived`，返回 `changed`；未变化或不存在均为 false |
+| PATCH | `/sessions/{id}/name` | 更新会话名称，接受 `{"name":"杭州三日游"}`，返回 `session_id` 和保存的 `name` |
 | DELETE | `/sessions/{id}` | 删除成功返回 204 |
 | POST | `/sessions/{id}/tasks` | 传入 `question`，返回 202 和任务 ID |
 | POST | `/sessions/{id}/compact` | 提交独立压缩，返回 202 |

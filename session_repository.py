@@ -124,6 +124,17 @@ class SessionRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def rename(self, session_id: str, name: str) -> str:
+        """更新目录名称并返回保存的名称。"""
+        name = name.strip()
+        if not name:
+            raise ValueError("会话名称不能为空")
+        with closing(get_connection()) as conn, conn:
+            cursor = conn.execute("UPDATE sessions SET name=? WHERE session_id=?", (name, session_id))
+            if not cursor.rowcount:
+                raise SessionNotFound(session_id)
+        return name
+
     def archive(self, session_id: str, is_archived: bool = True) -> bool:
         """设置归档标记，传入 False 可恢复展示；返回标记是否实际改变。"""
         with closing(get_connection()) as conn, conn:

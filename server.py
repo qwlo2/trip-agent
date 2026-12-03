@@ -147,6 +147,12 @@ async def open_session(request: Request, session_id: NonBlank):
     return {"session_id": await request.app.state.runtime.select_session(session_id)}
 
 
+@app.patch("/sessions/{session_id}/name")
+async def rename_session(request: Request, session_id: NonBlank, body: CreateSessionRequest):
+    name = await request.app.state.runtime.rename_session(session_id, body.name)
+    return {"session_id": session_id, "name": name}
+
+
 @app.patch("/sessions/{session_id}")
 async def archive_session(request: Request, session_id: NonBlank, body: ArchiveSessionRequest):
     return {"changed": await request.app.state.runtime.archive_session(session_id, body.archived)}

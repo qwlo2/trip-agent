@@ -62,8 +62,8 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
         },
         addEventListener() {},
         localStorage: {getItem: () => "a", setItem() {}, removeItem() {}},
-        fetch: async url => {
-            if (routes.has(url)) return routes.get(url)();
+        fetch: async (url, options) => {
+            if (routes.has(url)) return routes.get(url)(options);
             if (url === "/health") return response({status: "running"});
             if (url.startsWith("/sessions?")) return response([{session_id: "a", name: "旅行"}]);
             if (url.endsWith("/open")) return response(null, 204);
@@ -440,4 +440,120 @@ test("旧页失败或不相邻时允许重试和发送；未知 POST 结果恢�
     assert.equal(p.state.nextPosition, 5);
     assert.equal(p.state.history.length, 41);
     assert.equal(p.elements.get("older-feedback").textContent, "");
+});
+
+test("会话菜单独立操作，重命名保留聊天节点与连接", async () => {
+    const p = await page();
+    p.state.sessions.push({session_id: "b", name: "B"});
+    p.ctx.renderSessions();
+    const rows = () => p.elements.get("sessions").children;
+    let calls = 0, input = null;
+    p.ctx.prompt = (_, original) => { assert.equal(original, "旅行"); return input; };
+    p.routes.set("/sessions/a/name", options => {
+        calls++;
+        assert.equal(options.method, "PATCH");
+        assert.deepEqual(JSON.parse(options.body), {name: "杭州"});
+        return response({name: "保存的名称", session_id: "a"});
+    });
+    const version = p.state.version, source = p.state.source, node = p.reply();
+    const [, toggle, actions] = rows()[0].children;
+    toggle.onclick();
+    assert.equal(actions.hidden, false);
+    assert.equal(p.state.version, version);
+    for (input of [null, " ", "旅行"]) await actions.children[0].onclick();
+    p.ctx.confirm = () => false;
+    await actions.children[1].onclick();
+    assert.equal(calls, 0);
+    assert.equal(p.state.sessionId, "a");
+    input = "  杭州 ";
+    await actions.children[0].onclick();
+    assert.equal(calls, 1);
+    assert.equal(rows()[0].firstChild.textContent, "保存的名称");
+    assert.equal(p.elements.get("title").textContent, "保存的名称");
+    p.ctx.prompt = () => "新 B";
+    p.routes.set("/sessions/b/name", () => response({name: "新 B"}));
+    await rows()[1].children[2].firstChild.onclick();
+    assert.equal(p.state.title, "保存的名称");
+    assert.equal(p.state.source, source);
+    assert.equal(p.reply(), node);
+    assert.equal(p.state.version, version);
+});
+
+test("删除其他会话重置目录游标，管理期间继续接收 SSE", async () => {
+    const p = await page();
+    const other = {session_id: "b", name: "B"};
+    p.state.sessions.push(other);
+    p.state.offset = 50;
+    p.state.more = true;
+    const node = p.reply(), source = p.state.source, history = p.state.history;
+    p.step(1);
+    p.ctx.confirm = () => true;
+    let release, calls = 0;
+    p.routes.set("/sessions/b", options => {
+        assert.equal(options.method, "DELETE");
+        calls++;
+        return new Promise(r => {release = r;});
+    });
+    const pending = p.ctx.manageSession(other, "delete");
+    await p.ctx.manageSession(other, "delete");
+    await p.ctx.selectSession("b", "B");
+    await p.ctx.refresh();
+    assert.equal(calls, 1);
+    for (const id of ["more", "new-chat", "reload", "send"]) assert.ok(p.elements.get(id).disabled);
+    assert.equal(p.elements.get("stop").disabled, false);
+    p.elements.get("question").value = "草稿";
+    p.delta('{"answer":"继续生成');
+    release(response(null, 204));
+    await pending;
+    assert.equal(p.state.sessionId, "a");
+    assert.equal(p.state.offset, 1);
+    assert.equal(p.state.more, false);
+    assert.equal(p.reply(), node);
+    assert.equal(p.state.history, history);
+    assert.equal(p.state.source, source);
+    assert.equal(p.text(), "继续生成");
+    assert.equal(p.elements.get("question").value, "草稿");
+    assert.equal(p.state.sessionAction, null);
+});
+
+test("当前会话删除结果按 ID 确认，保留安全错误", async () => {
+    for (const [status, lookup, removed] of [[204, 0, true], [404, 0, true], [409, 0, false],
+        [500, 200, false], [500, 404, true], [500, 409, false]]) {
+        const p = await page();
+        p.ctx.confirm = () => true;
+        const detail = status === 500 ? "清理失败" : "会话占用或不存在";
+        let probes = 0, deletes = 0;
+        p.routes.set("/sessions/a", () => { deletes++; return response({detail}, status); });
+        p.routes.set("/sessions/a/messages?limit=1", () => { probes++; return response({}, lookup); });
+        p.routes.set("/sessions?limit=25&offset=0", () => response([{session_id: "b", name: "B"}]));
+        p.state.retry = "load";
+        await p.ctx.manageSession(p.state.sessions[0], "delete");
+        assert.equal(deletes, 1);
+        assert.equal(probes, Number(status === 500));
+        assert.equal(p.state.sessionId, removed ? null : "a");
+        assert.equal(p.streams[0].closed === true, removed);
+        assert.equal(p.state.sessionAction, null);
+        assert.equal(p.elements.get("reload").disabled, false);
+        if (removed) assert.equal(p.state.title, "新聊天");
+        if (status !== 204) assert.ok(p.elements.get("session-feedback").textContent.includes(detail));
+    }
+});
+
+test("删除确认后目录重载失败也不能恢复旧项", async () => {
+    const p = await page();
+    p.ctx.confirm = () => true;
+    let stale;
+    const url = "/sessions?limit=25&offset=0";
+    p.routes.set(url, () => new Promise(r => {stale = r;}));
+    const pending = p.ctx.loadSessions(true);
+    p.routes.set(url, () => response([{session_id: "a", name: "旅行"}]));
+    await p.ctx.loadSessions(true);
+    p.routes.set(url, () => response({}, 500));
+    p.routes.set("/sessions/a", () => response(null, 204));
+    await p.ctx.manageSession(p.state.sessions[0], "delete");
+    stale(response([{session_id: "a", name: "旅行"}]));
+    await pending;
+    assert.equal(p.state.sessions.length, 0);
+    assert.equal(p.state.more, false);
+    assert.ok(p.elements.get("session-feedback").textContent);
 });

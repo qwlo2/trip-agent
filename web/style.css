@@ -24,6 +24,12 @@ aside { width: 250px; flex: none; background: #f0f1eb; border-right: 1px solid v
 aside h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 10px 10px; }
 nav { overflow-y: auto; min-height: 0; }
 nav button { display: block; text-align: left; width: 100%; padding: 9px 12px; font-size: 14px; border-radius: 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.session-actions { grid-column: 1 / -1; display: flex; justify-content: end; }
+.session-actions button { width: auto; }
+.session-actions .delete { color: #93482e; }
+#session-feedback { color: #93482e; font-size: 13px; overflow-wrap: anywhere; }
+#session-feedback:not(:empty) { padding: 6px; }
 nav button:hover, .quiet:hover { background: #e8eae2; }
 nav [aria-current="page"] { background: #dee6da; color: #17392d; font-weight: 600; }
 .quiet { font-size: 13px; padding: 6px 9px; border-radius: 6px; color: var(--green); }

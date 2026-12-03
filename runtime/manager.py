@@ -290,6 +290,11 @@ class RuntimeManager:
         with self._manage():
             return await blocking(self._directory.record_open, session_id)
 
+    async def rename_session(self, session_id: str, name: str) -> str:
+        """独占会话并更新目录名称。"""
+        with self._manage(session_id):
+            return await blocking(self._directory.rename, session_id, name)
+
     async def archive_session(self, session_id: str, archived: bool = True) -> bool:
         """独占会话并设置归档或恢复状态，返回归档标记是否实际改变。"""
         with self._manage(session_id):

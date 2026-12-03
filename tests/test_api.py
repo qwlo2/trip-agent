@@ -209,6 +209,55 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await self.stack.aclose()
         self.model.close.assert_awaited_once()
 
+    async def test_rename_session(self):
+        # 隔离后台记忆作业自身的写入，以便逐行比较重命名前后的状态。
+        self.rt._memory.stop()
+        await asyncio.wait_for(self.rt._memory_task, 5)
+        sid = await self.create()
+        await self.create("杭州")
+        url = f"/sessions/{sid}/name"
+        task = await self.submit(sid)
+        await asyncio.wait_for(self.rt.wait(task), 5)
+        await self.http.get(f"/sessions/{sid}/messages")
+        path = get_data_paths().event_log(sid)
+
+        def snapshot():
+            with closing(get_connection()) as conn:
+                row = dict(conn.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone())
+                row.pop("name")
+                memory = [list(map(tuple, conn.execute("SELECT * FROM " + table)))
+                          for table in ("stage1_outputs", "memory_jobs")]
+            return row, memory, path.read_bytes(), path.with_name("turns.idx").read_bytes()
+
+        before = snapshot()
+        with patch.object(self.rt, "_get_or_open", side_effect=AssertionError("不应加载 Agent")):
+            for name in ("  杭州 ", "杭州"):
+                result = await self.http.patch(url, json={"name": name})
+                self.assertEqual((result.status_code, result.json()), (200, {"session_id": sid, "name": "杭州"}))
+        rows = (await self.http.get("/sessions")).json()
+        self.assertEqual([r["name"] for r in rows], ["杭州", "杭州"])
+        self.assertEqual(snapshot(), before)
+        for body in ({}, {"name": "  "}, {"name": 1}):
+            self.assertEqual((await self.http.patch(url, json=body)).status_code, 422)
+        self.assertEqual((await self.http.patch("/sessions/missing/name", json={"name": "X"})).status_code, 404)
+
+        entered = asyncio.Event()
+        async def held(*args, **kwargs):
+            entered.set()
+            await asyncio.wait_for(self.release.wait(), 5)
+            return completion("完成")
+        self.model.ask_stream.side_effect = held
+        task = await self.submit(sid)
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            self.assertEqual((await self.http.patch(url, json={"name": "占用"})).status_code, 409)
+            self.assertEqual((await self.http.delete(f"/sessions/{sid}")).status_code, 409)
+        finally:
+            self.release.set()
+        self.assertEqual((await asyncio.wait_for(self.rt.wait(task), 5))["status"], "completed")
+        await self.rt.shutdown()
+        self.assertEqual((await self.http.patch(url, json={"name": "关闭"})).status_code, 503)
+
     async def test_start_failure(self):
         fresh = FastAPI(lifespan=server.lifespan)
         with patch("runtime.manager.MemoryManager.recover", side_effect=RuntimeError("startup")), self.assertRaisesRegex(

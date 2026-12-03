@@ -17,7 +17,7 @@ const statusText = {queued: "等待执行", running: "正在处理", cancelling:
 const historyStatus = {cancelled: "已停止", error: "回答失败", max_steps: "已达到最大执行步数"};
 const storageKey = "trip-agent.lastSession";
 const state = {
-    sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false,
+    sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false, sessionAction: null,
     sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null,
     nextPosition: null, olderRequest: null,
     version: 0, loading: false, submitting: false, stopping: false,
@@ -69,18 +69,97 @@ function renderSessions() {
         button.title = item.name;
         if (item.session_id === state.sessionId) button.setAttribute("aria-current", "page");
         button.onclick = () => selectSession(item.session_id, item.name);
-        list.append(button);
+        const row = element("div", "session-row", "");
+        const toggle = element("button", "", "···");
+        toggle.setAttribute("aria-label", item.name + "的操作");
+        toggle.setAttribute("aria-expanded", "false");
+        const actions = element("div", "session-actions", "");
+        actions.hidden = true;
+        toggle.onclick = () => {
+            actions.hidden = !actions.hidden;
+            toggle.setAttribute("aria-expanded", String(!actions.hidden));
+        };
+        const rename = element("button", "", "重命名");
+        const remove = element("button", "delete", "删除");
+        rename.onclick = () => manageSession(item, "rename");
+        remove.onclick = () => manageSession(item, "delete");
+        actions.append(rename, remove);
+        row.append(button, toggle, actions);
+        list.append(row);
     }
     $("sessions").replaceChildren(list);
     $("more").hidden = !state.more;
-    $("more").disabled = state.listBusy;
+    controls();
+}
+
+async function manageSession(item, action) {
+    if (state.sessionAction || state.listBusy || state.loading || state.submitting) return;
+    const feedback = $("session-feedback");
+    feedback.textContent = "";
+    const id = item.session_id;
+    let name;
+    if (action === "rename") {
+        name = window.prompt("新的会话名称", item.name)?.trim();
+        if (name === undefined || name === item.name) return;
+        if (!name) {
+            feedback.textContent = "请输入会话名称。";
+            return;
+        }
+    } else if (!window.confirm("确定删除该会话及其聊天记录？此操作无法撤销。")) return;
+
+    state.sessionAction = action;
+    controls();
+    try {
+        if (action === "rename") {
+            const saved = await request(sessionUrl(id) + "/name", {name}, "PATCH");
+            item.name = saved.name;
+            if (id === state.sessionId) $("title").textContent = state.title = saved.name;
+            renderSessions();
+        } else {
+            await deleteSession(id, feedback);
+        }
+    } catch (error) {
+        const message = error.status === 409
+            ? error.message + "。请等待任务结束或先停止生成。" : error.message;
+        feedback.textContent = [feedback.textContent, message].filter(Boolean).join(" ");
+    } finally {
+        state.sessionAction = null;
+        controls();
+    }
+}
+
+async function deleteSession(id, feedback) {
+    let removed = true;
+    try {
+        await request(sessionUrl(id), undefined, "DELETE");
+    } catch (error) {
+        if (error.status && error.status < 500 && error.status !== 404) throw error;
+        feedback.textContent = error.message;
+        if (error.status !== 404) {
+            // 目录第一页可能没有该 ID，按 ID 只读复查，不增加打开次数。
+            removed = false;
+            try {
+                await request(sessionUrl(id) + "/messages?limit=1");
+            } catch (check) {
+                removed = check.status === 404;
+            }
+        }
+    }
+    if (removed) {
+        state.sessions = state.sessions.filter(s => s.session_id !== id);
+        state.more = false;
+        state.offset = 0;
+        if (id === state.sessionId) resetView(null, "新聊天");
+        else renderSessions();
+    }
+    await loadSessions(true);
 }
 
 async function loadSessions(reset) {
     const token = ++state.listVersion;
     const offset = reset ? 0 : state.offset;
     state.listBusy = true;
-    $("more").disabled = true;
+    controls();
     try {
         const rows = await request("/sessions?limit=25&offset=" + offset);
         if (token !== state.listVersion) return;
@@ -105,6 +184,9 @@ function resizeInput() {
 
 function controls() {
     const task = state.task;
+    const managing = state.sessionAction !== null;
+    $("sessions").inert = managing || state.loading || state.listBusy || state.submitting;
+    $("more").disabled = managing || state.listBusy || state.submitting || state.loading;
     $("history-nav").hidden = state.nextPosition === null;
     $("older").disabled = !!state.olderRequest || state.loading || state.submitting;
     $("older").textContent = state.olderRequest ? "正在加载…" : "加载更早的消息";
@@ -115,15 +197,15 @@ function controls() {
     $("feedback").classList.toggle("error", Boolean(state.error));
     $("retry").hidden = !state.retry;
     $("retry").textContent = state.retry === "connect" ? "重新连接" : "重新加载";
-    $("retry").disabled = state.loading || state.submitting;
+    $("retry").disabled = managing || state.loading || state.submitting;
     $("send").hidden = Boolean(task);
     $("send").disabled = !($("question").value.trim()) || Boolean(task) ||
-        state.loading || state.submitting || state.retry === "load" || orphan;
+        managing || state.loading || state.submitting || state.retry === "load" || orphan;
     $("question").readOnly = state.submitting;
     $("stop").hidden = !task;
     $("stop").disabled = !task || state.loading || state.stopping || task.status === "cancelling";
-    $("new-chat").disabled = state.submitting;
-    $("reload").disabled = state.submitting || state.loading;
+    $("new-chat").disabled = managing || state.submitting;
+    $("reload").disabled = managing || state.submitting || state.loading;
 }
 
 function nearBottom(pane) {
@@ -414,7 +496,7 @@ async function recover(v, scroll, merge = false) {
 }
 
 async function selectSession(id, title) {
-    if (state.submitting) return;
+    if (state.sessionAction || state.submitting) return;
     const v = resetView(id, title);
     try {
         await request(sessionUrl(id) + "/open", undefined, "POST");
@@ -435,7 +517,8 @@ async function selectSession(id, title) {
 }
 
 async function refresh() {
-    if (state.submitting || state.loading) return;
+    if (state.sessionAction || state.submitting || state.loading) return;
+    $("session-feedback").textContent = "";
     const v = ++state.version;
     invalidateOlderRequest();
     closeStream();
@@ -583,7 +666,7 @@ document.addEventListener("keydown", event => { if (event.key === "Escape") navi
 window.addEventListener("pagehide", closeStream);
 window.addEventListener("pageshow", event => {
     if (!event.persisted) return;
-    if (state.loading || state.submitting) {
+    if (state.loading || state.submitting || state.sessionAction) {
         window.location.reload();
         return;
     }
