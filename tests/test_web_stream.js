@@ -18,6 +18,9 @@ class Element {
     value = "";
     style = {};
     classList = {toggle() {}, remove() {}};
+    get firstElementChild() { return this.children[0]; }
+    getBoundingClientRect() { return {top: 0}; }
+    prepend(fragment) { this.children.unshift(...fragment.children); }
     append(...nodes) { this.children.push(...nodes); }
     replaceChildren(fragment) { this.children = fragment.children; }
     get firstChild() { return this.children[0]; }
@@ -64,7 +67,12 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
             if (url === "/health") return response({status: "running"});
             if (url.startsWith("/sessions?")) return response([{session_id: "a", name: "旅行"}]);
             if (url.endsWith("/open")) return response(null, 204);
-            if (url.endsWith("/messages")) return response({turns: model.history, incomplete_turn: null});
+            const page = url.match(/^\/sessions\/[^/]+\/messages\?limit=20(?:&position=(\d+))?$/);
+            if (page) {
+                const end = Math.min(Number(page[1] ?? model.history.length), model.history.length);
+                const start = Math.max(0, end - 20);
+                return response({turns: model.history.slice(start, end), next_position: start || null, incomplete_turn: null});
+            }
             if (url === "/tasks") return response([model.task]);
             if (url === "/tasks/task") return response(model.task);
             throw Error(url);
@@ -182,7 +190,7 @@ test("完成快照校正预览，等待历史期间迟到的查询不能重新�
     const p = await page();
     p.step(1); p.delta('{"answer":"草稿');
     let resolveHistory, resolveTask;
-    p.routes.set("/sessions/a/messages", () => new Promise(r => {resolveHistory = r;}));
+    p.routes.set("/sessions/a/messages?limit=20", () => new Promise(r => {resolveHistory = r;}));
     p.routes.set("/tasks/task", () => new Promise(r => {resolveTask = r;}));
     const pending = p.ctx.confirmTask(p.state.version, "task", true);
     p.emit("task/end", {...p.model.task, turn: 5, status: "completed", answer: "**完整回答**"});
@@ -196,7 +204,7 @@ test("完成快照校正预览，等待历史期间迟到的查询不能重新�
     await pending;
     assert.equal(p.state.task, null);
     assert.equal(p.streams.length, 1);
-    resolveHistory(response({turns: [oldTurn, finalTurn], incomplete_turn: null}));
+    resolveHistory(response({turns: [oldTurn, finalTurn], next_position: null, incomplete_turn: null}));
     await settled();
     assert.equal(p.reply(), undefined);
     assert.equal(p.messages().at(-1).firstChild.innerHTML, "<p>历史回答</p>\n");
@@ -256,14 +264,14 @@ test("提交问题后开始流式展示，终态历史读取失败可重新加�
     const node = p.reply().firstChild;
     p.delta("西湖");
     assert.equal(node.data, "杭州西湖");
-    p.routes.set("/sessions/a/messages", () => response({}, 500));
+    p.routes.set("/sessions/a/messages?limit=20", () => response({}, 500));
     p.emit("task/end", {...p.model.task, status: "completed", answer: "**最终回答**"});
     assert.equal(p.reply(), undefined);
     assert.equal(p.messages().at(-1).innerHTML, "<p><strong>最终回答</strong></p>\n");
     await settled();
     assert.equal(p.state.history.length, 0);
     assert.equal(p.state.retry, "load");
-    p.routes.delete("/sessions/a/messages");
+    p.routes.delete("/sessions/a/messages?limit=20");
     p.model.task.status = "completed";
     p.model.history = [finalTurn];
     await p.ctx.refresh();
@@ -310,4 +318,126 @@ test("完整回答转义原始标签并限制链接及图片", async () => {
     }
     assert.equal(p.ctx.renderMarkdown("```\n<iframe>\n```").innerHTML,
         "<pre><code>&lt;iframe&gt;\n</code></pre>\n");
+});
+
+function historyRows(count) {
+    return Array.from({length: count}, (_, i) => ({turn: 10 + i * 3, user: "问题" + i, assistant: "**回答" + i + "**"}));
+}
+
+function holdOlder(p, position) {
+    let resolve;
+    const url = "/sessions/a/messages?limit=20&position=" + position;
+    p.routes.set(url, () => new Promise(r => {resolve = r;}));
+    const pending = p.elements.get("older").onclick();
+    return {pending, url, release: data => resolve(data)};
+}
+
+test("旧页逐页前插，保留流式及历史节点，按响应时的阅读位置补偿", async t => {
+    const history = historyRows(43);
+    const p = await page({history});
+    const older = p.elements.get("older");
+    const nav = p.elements.get("history-nav");
+    assert.equal(p.state.nextPosition, 23);
+    assert.equal(p.state.history.length, 20);
+    await older.onclick();
+    assert.equal(p.state.nextPosition, 3);
+    p.step(1); p.delta('{"answer":"流式');
+    const source = p.state.source, preview = p.state.preview, node = p.reply();
+    const anchor = p.messages()[0], reply = p.messages()[1], pane = p.elements.get("scroll");
+    anchor.getBoundingClientRect = () => ({
+        top: p.messages().indexOf(anchor) * 30 + (nav.hidden ? 0 : 40) - pane.scrollTop,
+    });
+    const render = t.mock.method(vm.runInContext("markdown", p.ctx), "render");
+    pane.scrollTop = 0;
+    const req = holdOlder(p, 3);
+    assert.ok(older.disabled);
+    assert.match(older.textContent, /正在加载/);
+    await older.onclick();
+    pane.scrollTop = 12;
+    const top = anchor.getBoundingClientRect().top;
+    req.release(response({turns: history.slice(0, 3), next_position: null, incomplete_turn: 999}));
+    await req.pending;
+    assert.equal(anchor.getBoundingClientRect().top, top);
+    assert.equal(pane.scrollTop, 152);
+    assert.equal(render.mock.callCount(), 3);
+    assert.equal(p.messages()[7], reply);
+    assert.equal(p.reply(), node);
+    assert.equal(p.state.preview, preview);
+    assert.equal(p.state.source, source);
+    assert.equal(p.streams.length, 1);
+    assert.equal(p.state.incomplete, null);
+    assert.equal(p.text(), "流式");
+    p.delta("继续");
+    assert.equal(p.text(), "流式继续");
+    assert.ok(nav.hidden);
+    assert.deepEqual(Array.from(p.state.history, t => t.turn), history.map(t => t.turn));
+});
+
+for (const [kind, count, start] of [["重叠", 46, 5], ["相邻", 65, 5], ["缺口", 66, 46], ["缩短", 44, 24]]) {
+    test("终态最新页合并：" + kind, async () => {
+        const p = await page({history: historyRows(45)});
+        await p.ctx.loadOlderHistory();
+        assert.equal(p.state.nextPosition, 5);
+        p.model.history = historyRows(count);
+        p.model.history[count - 20].assistant = "更新";
+        p.emit("task/end", {...p.model.task, status: "cancelled"});
+        await settled();
+        assert.deepEqual(Array.from(p.state.history, t => [t.turn, t.assistant]),
+            p.model.history.slice(start).map(t => [t.turn, t.assistant]));
+        assert.equal(p.state.nextPosition, start);
+    });
+}
+
+for (const action of ["switch", "refresh", "finish"]) {
+    test("过期旧页不能覆盖新请求：" + action, async () => {
+        const p = await page({history: historyRows(25)});
+        const stale = holdOlder(p, 5);
+        if (action === "switch") await p.ctx.selectSession("b", "B");
+        if (action === "refresh") await p.ctx.refresh();
+        if (action === "finish") await p.ctx.finish(p.state.version, null);
+        const nextUrl = "/sessions/" + p.state.sessionId + "/messages?limit=20&position=5";
+        let resolve;
+        p.routes.set(nextUrl, () => new Promise(r => {resolve = r;}));
+        const pending = p.ctx.loadOlderHistory(), token = p.state.olderRequest;
+        stale.release(action === "refresh" ? response({}, 500) :
+            response({turns: historyRows(5), next_position: null, incomplete_turn: 100}));
+        await stale.pending;
+        assert.equal(p.state.olderRequest, token);
+        assert.equal(p.state.history.length, 20);
+        assert.equal(p.elements.get("older-feedback").textContent, "");
+        resolve(response({turns: historyRows(5), next_position: null, incomplete_turn: null}));
+        await pending;
+        assert.equal(p.state.history.length, 25);
+    });
+}
+
+test("旧页失败或不相邻时允许重试和发送；未知 POST 结果恢复时保留连续历史", async () => {
+    const p = await page({history: historyRows(45)});
+    p.model.task.status = "completed";
+    await p.ctx.refresh();
+    const url = "/sessions/a/messages?limit=20&position=25";
+    for (const result of [response({}, 500), response({turns: historyRows(2), next_position: 2})]) {
+        p.routes.set(url, () => result);
+        const history = p.state.history;
+        await p.ctx.loadOlderHistory();
+        assert.equal(p.state.history, history);
+        assert.equal(p.state.nextPosition, 25);
+        assert.equal(p.elements.get("older").disabled, false);
+        assert.ok(p.elements.get("older-feedback").textContent);
+        assert.equal(p.state.retry, "");
+    }
+    p.routes.delete(url);
+    await p.ctx.loadOlderHistory();
+    const stale = holdOlder(p, 5);
+    p.routes.set("/sessions/a/tasks", () => response({}, 500));
+    p.elements.get("question").value = "再问";
+    p.elements.get("question").oninput();
+    assert.equal(p.elements.get("send").disabled, false);
+    p.model.history = historyRows(46);
+    await p.ctx.submit({preventDefault() {}});
+    stale.release(response({}, 500));
+    await stale.pending;
+    assert.equal(p.state.nextPosition, 5);
+    assert.equal(p.state.history.length, 41);
+    assert.equal(p.elements.get("older-feedback").textContent, "");
 });

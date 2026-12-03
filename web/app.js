@@ -10,6 +10,7 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
 };
 
 const $ = id => document.getElementById(id);
+const HISTORY_PAGE_SIZE = 20;
 const ACTIVE = new Set(["queued", "running", "cancelling"]);
 const statusText = {queued: "等待执行", running: "正在处理", cancelling: "正在停止",
     completed: "正在读取最终历史", cancelled: "已停止", failed: "回答失败"};
@@ -18,6 +19,7 @@ const storageKey = "trip-agent.lastSession";
 const state = {
     sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false,
     sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null,
+    nextPosition: null, olderRequest: null,
     version: 0, loading: false, submitting: false, stopping: false,
     phase: "", error: "", retry: "", title: "新聊天"
 };
@@ -103,6 +105,9 @@ function resizeInput() {
 
 function controls() {
     const task = state.task;
+    $("history-nav").hidden = state.nextPosition === null;
+    $("older").disabled = !!state.olderRequest || state.loading || state.submitting;
+    $("older").textContent = state.olderRequest ? "正在加载…" : "加载更早的消息";
     const orphan = state.incomplete !== null && !(task?.kind === "turn" && task.turn === state.incomplete);
     const notes = [state.error, state.phase, orphan ? "历史中有未闭合的轮次 " + state.incomplete : ""];
     const text = notes.filter(Boolean).join("\n");
@@ -132,31 +137,33 @@ function renderMarkdown(text) {
     return node;
 }
 
+function renderTurn(list, turn) {
+    const user = element("div", "user", turn.user);
+    user.dataset.turn = turn.turn;
+    list.append(user);
+    if (turn.assistant !== null) {
+        const reply = document.createElement("div");
+        const copy = element("button", "copy quiet", "复制回答");
+        copy.onclick = async () => {
+            try {
+                await navigator.clipboard.writeText(turn.assistant);
+                copy.textContent = "已复制";
+            } catch {
+                copy.textContent = "复制失败，请选择文本复制";
+            }
+        };
+        reply.append(renderMarkdown(turn.assistant), copy);
+        list.append(reply);
+    } else {
+        list.append(element("div", "outcome", historyStatus[turn.status]));
+    }
+}
+
 function render(scroll = "near", task = state.task) {
     const pane = $("scroll");
     const near = nearBottom(pane);
     const list = document.createDocumentFragment();
-    for (const turn of state.history) {
-        const user = element("div", "user", turn.user);
-        user.dataset.turn = turn.turn;
-        list.append(user);
-        if (turn.assistant !== null) {
-            const reply = document.createElement("div");
-            const copy = element("button", "copy quiet", "复制回答");
-            copy.onclick = async () => {
-                try {
-                    await navigator.clipboard.writeText(turn.assistant);
-                    copy.textContent = "已复制";
-                } catch {
-                    copy.textContent = "复制失败，请选择文本复制";
-                }
-            };
-            reply.append(renderMarkdown(turn.assistant), copy);
-            list.append(reply);
-        } else {
-            list.append(element("div", "outcome", historyStatus[turn.status]));
-        }
-    }
+    for (const turn of state.history) renderTurn(list, turn);
     if (task?.kind === "turn" && !state.history.some(t => t.turn === task.turn)) {
         const temp = element("div", "user", task.question);
         temp.dataset.taskId = task.task_id;
@@ -198,6 +205,8 @@ function resetView(id, title) {
     closeStream();
     clearPreview();
     state.version++;
+    invalidateOlderRequest();
+    state.nextPosition = null;
     Object.assign(state, {sessionId: id, title, history: [], incomplete: null, task: null,
         submitting: false, stopping: false, loading: Boolean(id), phase: "", error: "", retry: ""});
     if (id) localStorage.setItem(storageKey, id);
@@ -216,11 +225,67 @@ function problem(error, retry = "load") {
     controls();
 }
 
-async function loadHistory(v) {
-    const result = await request(sessionUrl(state.sessionId) + "/messages");
+function invalidateOlderRequest() {
+    state.olderRequest = null;
+    $("older-feedback").textContent = "";
+}
+
+function historyUrl() {
+    return sessionUrl(state.sessionId) + "/messages?limit=" + HISTORY_PAGE_SIZE;
+}
+
+async function loadHistory(v, merge = false) {
+    const result = await request(historyUrl());
     if (v !== state.version) return;
-    state.history = result.turns;
+    const oldStart = state.nextPosition ?? 0;
+    const oldEnd = oldStart + state.history.length;
+    const newStart = result.next_position ?? 0;
+    const newEnd = newStart + result.turns.length;
+    // 仅保留最新页之前、与其连续且仍然有效的前缀。
+    if (merge && state.history.length && oldStart < newStart && newStart <= oldEnd && oldEnd <= newEnd) {
+        state.history = state.history.slice(0, newStart - oldStart).concat(result.turns);
+    } else {
+        state.history = result.turns;
+        state.nextPosition = result.next_position;
+    }
     state.incomplete = result.incomplete_turn;
+}
+
+async function loadOlderHistory() {
+    const position = state.nextPosition;
+    if (!state.sessionId || position === null || state.olderRequest || state.loading || state.submitting) return;
+    const v = state.version;
+    const token = {};
+    state.olderRequest = token;
+    const current = () => v === state.version && state.olderRequest === token;
+    const feedback = $("older-feedback");
+    feedback.textContent = "";
+    controls();
+    let anchor, previousTop;
+    try {
+        const result = await request(historyUrl() + "&position=" + position);
+        if (!current()) return;
+        if (!result.turns.length || (result.next_position ?? 0) + result.turns.length !== position) {
+            feedback.textContent = "历史分页已变化，请重新加载。";
+            return;
+        }
+        const fragment = document.createDocumentFragment();
+        for (const turn of result.turns) renderTurn(fragment, turn);
+        const messages = $("messages");
+        anchor = messages.firstElementChild;
+        previousTop = anchor.getBoundingClientRect().top;
+        messages.prepend(fragment);
+        state.history = result.turns.concat(state.history);
+        state.nextPosition = result.next_position;
+    } catch (error) {
+        if (current()) feedback.textContent = error.message;
+    } finally {
+        if (current()) {
+            state.olderRequest = null;
+            controls();
+            if (anchor) $("scroll").scrollTop += anchor.getBoundingClientRect().top - previousTop;
+        }
+    }
 }
 
 function phaseFor(task) {
@@ -229,6 +294,7 @@ function phaseFor(task) {
 }
 
 async function finish(v, snapshot) {
+    invalidateOlderRequest();
     closeStream();
     clearPreview();
     state.task = null;
@@ -238,7 +304,7 @@ async function finish(v, snapshot) {
     state.error = state.retry = "";
     render("near", snapshot?.status === "completed" ? snapshot : null);
     try {
-        await loadHistory(v);
+        await loadHistory(v, true);
         if (v !== state.version) return;
         if (!snapshot || snapshot.status === "completed") state.phase = "";
     } catch (error) {
@@ -334,11 +400,12 @@ function watch(v, id) {
     };
 }
 
-async function recover(v, scroll) {
+async function recover(v, scroll, merge = false) {
+    invalidateOlderRequest();
     const tasks = await request("/tasks");
     if (v !== state.version) return;
     const found = tasks.find(t => t.session_id === state.sessionId && ACTIVE.has(t.status));
-    await loadHistory(v);
+    await loadHistory(v, merge);
     if (v !== state.version) return;
     state.task = found || null;
     state.error = state.retry = state.phase = "";
@@ -370,6 +437,7 @@ async function selectSession(id, title) {
 async function refresh() {
     if (state.submitting || state.loading) return;
     const v = ++state.version;
+    invalidateOlderRequest();
     closeStream();
     clearPreview();
     state.stopping = false;
@@ -437,7 +505,7 @@ async function submit(event) {
         if (v !== state.version) return;
         // POST 结果可能未知。只重查目录、任务和历史，保留草稿供用户决定。
         try {
-            if (state.sessionId) await recover(v, "near");
+            if (state.sessionId) await recover(v, "near", true);
             else await loadSessions(true);
             if (v === state.version) state.error = error.message;
         } catch (readError) {
@@ -498,6 +566,7 @@ $("more").onclick = async () => {
     try { await loadSessions(false); }
     catch (error) { if (v === state.version) problem(error); }
 };
+$("older").onclick = loadOlderHistory;
 $("reload").onclick = refresh;
 $("retry").onclick = async () => {
     if (state.retry !== "connect" || !state.task) return refresh();
