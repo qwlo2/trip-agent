@@ -46,6 +46,7 @@ class Element {
     get firstChild() { return this.children[0]; }
     setAttribute(key, value) { this[key] = value; }
     hasAttribute(key) { return key in this; }
+    removeAttribute(key) { delete this[key]; }
 }
 
 function response(data, status = 200) {
@@ -73,7 +74,9 @@ async function page({turn = null, kind = "turn", history = [oldTurn], storage = 
         emit(type, data = {}) { this.handlers[type]({data: JSON.stringify(data)}); }
         close() { this.closed = true; }
     }
-    const systemTheme = {matches: false, addEventListener(_, fn) { this.changed = fn; }};
+    const mediaQuery = () => ({matches: false, addEventListener(_, fn) { this.changed = fn; }});
+    const systemTheme = mediaQuery();
+    const windowEvents = new Map();
     for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) {
         const node = elements.get(id);
         for (const [, key, value] of tag.matchAll(/data-(i18n|label)="([^"]+)"/g)) node.dataset[key] = value;
@@ -84,17 +87,23 @@ async function page({turn = null, kind = "turn", history = [oldTurn], storage = 
         for (const child of node.children ?? []) yield* descendants(child);
     }
     const ctx = vm.createContext({
-        EventSource, matchMedia: query => query.includes("color-scheme") ? systemTheme : {matches: false},
+        EventSource, matchMedia: query => query.includes("color-scheme") ? systemTheme : mediaQuery(),
+        ResizeObserver: class { observe() {} },
+        clearTimeout, setTimeout: fn => setTimeout(fn, 1800).unref(),
         document: {
             documentElement: new Element(),
+            querySelector: () => elements.get("sessions").children
+                .map(row => row.children[2]).find(actions => actions.children.length && actions.open),
             querySelectorAll: selector => [...elements.values()].flatMap(node => [...descendants(node)])
                 .filter(node => node.dataset?.[selector.slice(6, -1)]),
             body: new Element(), addEventListener() {},
             getElementById: id => elements.get(id) ?? messages().find(node => node.id === id),
             createElement: () => new Element(), createDocumentFragment: () => new Element(),
+            createElementNS: () => new Element(),
             createTextNode: data => ({data, appendData(text) { this.data += text; }}),
         },
-        addEventListener() {},
+        addEventListener: (name, handler) => windowEvents.set(name, handler),
+        innerWidth: 1440, innerHeight: 900,
         localStorage: {getItem: key => storage.get(key) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k)},
         fetch: async (url, options) => {
             if (routes.has(url)) return routes.get(url)(options);
@@ -122,7 +131,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn], storage = 
     const delta = (text, n = 1) => emit("llm/content_delta", {turn: 5, step: n, delta: text});
     const think = (delta, step = 1) => emit("llm/reasoning_delta", {turn: 5, step, delta});
     const panel = () => messages().find(node => node.id === "streaming-reasoning");
-    return {ctx, elements, model, routes, streams, systemTheme, storage, messages, reply, emit, step, delta, think, panel,
+    return {ctx, elements, model, routes, streams, systemTheme, storage, messages, reply, emit, step, delta, think, panel, windowEvents,
         text: () => reply()?.firstChild.data, state: vm.runInContext("state", ctx)};
 }
 
@@ -363,7 +372,7 @@ test("历史回答使用实际 Markdown 发行库，复制保留原文", async (
         "", "> 引用", "", "---", "", "|时间|行程|", "|---|---|", "|早晨|湖滨|",
         "", "行内 `code`", "", "```js", "  hello()"].join("\n");
     const p = await page({history: [{...oldTurn, assistant: source}]});
-    const [answer, copy] = p.messages()[1].children;
+    const [answer, copy, feedback] = p.messages()[1].children;
     for (const part of ["<h1>杭州 🚀</h1>", "<strong>粗体</strong>", "<em>斜体</em>", "<s>删除</s>",
         "<ol>", "<li>西湖\n<ul>", "<blockquote>", "<hr>", "<table>", "<th>时间</th>", "<td>湖滨</td>",
         "<code>code</code>", '<pre><code class="language-js">  hello()</code></pre>']) {
@@ -373,6 +382,15 @@ test("历史回答使用实际 Markdown 发行库，复制保留原文", async (
     p.ctx.navigator = {clipboard: {writeText: async text => { copied = text; }}};
     await copy.onclick();
     assert.equal(copied, source);
+    assert.equal(feedback.textContent, "已复制");
+    assert.ok(copy.classList.contains("copied"));
+    p.ctx.navigator = {};
+    await copy.onclick();
+    assert.match(feedback.textContent, /无法在此页面自动复制/);
+    assert.equal(copy.classList.contains("copied"), false);
+    p.ctx.navigator = {clipboard: {writeText: async () => { throw Error("denied"); }}};
+    await copy.onclick();
+    assert.match(feedback.textContent, /复制失败/);
     assert.equal(p.state.history[0].assistant, source);
 });
 
@@ -582,7 +600,7 @@ test("会话菜单独立操作，重命名保留聊天节点与连接", async ()
     assert.equal(actions.popover, "auto");
     assert.equal(p.state.version, version);
     const dialog = p.elements.get("session-dialog"), input = p.elements.get("session-name");
-    for (const value of [null, " ", "旅行"]) {
+    for (const value of [null, "旅行"]) {
         actions.children[0].onclick();
         assert.equal(dialog.open, true);
         assert.equal(input.value, "旅行");
@@ -590,6 +608,16 @@ test("会话菜单独立操作，重命名保留聊天节点与连接", async ()
         else { input.value = value; await confirmDialog(p); }
         assert.equal(dialog.open, false);
     }
+    actions.children[0].onclick();
+    input.value = " ";
+    await confirmDialog(p);
+    assert.equal(dialog.open, true);
+    assert.equal(input["aria-invalid"], "true");
+    assert.equal(p.elements.get("name-feedback").textContent, "请输入会话名称。");
+    input.value = "旅行";
+    input.oninput();
+    assert.equal(p.elements.get("name-feedback").hidden, true);
+    await confirmDialog(p);
     actions.children[1].onclick();
     assert.match(p.elements.get("dialog-description").textContent, /旅行.*不可撤销/);
     p.elements.get("dialog-cancel").onclick();
@@ -738,7 +766,7 @@ test("外观和语言即时更新，保留草稿、流式节点和用户内容",
     p.systemTheme.matches = true; p.systemTheme.changed();
     assert.equal(root.dataset.theme, "dark");
     assert.equal(root.lang, "en");
-    assert.equal(p.elements.get("settings").textContent, "Settings");
+    assert.equal(p.elements.get("settings-label").textContent, "Settings");
     assert.equal(p.elements.get("question").placeholder, "Ask a travel question");
     assert.equal(p.elements.get("stop")["aria-label"], "Stop generating");
     assert.equal(p.elements.get("activity").textContent, "Generating response");
@@ -757,6 +785,49 @@ test("外观和语言即时更新，保留草稿、流式节点和用户内容",
     const restored = await page({storage: p.storage});
     assert.equal(restored.ctx.document.documentElement.lang, "en");
     assert.equal(restored.elements.get("theme").value, "system");
+});
+
+test("翻译保留 SVG，会话菜单在滚动、折叠及窗口变动时关闭", async () => {
+    const p = await page();
+    const [, toggle, actions] = p.elements.get("sessions").children[0].children;
+    const rename = actions.firstChild;
+    const icon = rename.firstChild;
+    toggle.getBoundingClientRect = () => ({top: 80, bottom: 114, right: 240});
+    for (const close of [
+        p.elements.get("sidebar-scroll").onscroll,
+        p.elements.get("close-sidebar").onclick,
+        p.windowEvents.get("resize")
+    ]) {
+        actions.open = true;
+        actions.onbeforetoggle({newState: "open"});
+        assert.equal(toggle["aria-expanded"], "true");
+        close();
+        assert.equal(toggle["aria-expanded"], "false");
+    }
+    p.elements.get("language").value = "en";
+    p.elements.get("language").onchange();
+    assert.equal(rename.firstChild, icon);
+    assert.equal(icon.firstChild.href, "#icon-rename");
+    assert.equal(rename.lastElementChild.textContent, "Rename");
+    assert.equal(toggle.title, "Actions for 旅行");
+});
+
+test("远离最新消息时显示返回按钮，点击保留当前消息与流连接", async () => {
+    const p = await page();
+    const pane = p.elements.get("scroll"), button = p.elements.get("bottom");
+    const source = p.state.source, reply = p.reply();
+    Object.assign(pane, {scrollHeight: 1200, scrollTop: 750, clientHeight: 400});
+    pane.onscroll();
+    assert.equal(button.hidden, true);
+    pane.scrollTop = 500;
+    pane.onscroll();
+    assert.equal(button.hidden, false);
+    button.onclick();
+    assert.equal(pane.scrollTop, pane.scrollHeight);
+    assert.equal(button.hidden, true);
+    assert.equal(p.state.source, source);
+    assert.equal(p.reply(), reply);
+    assert.equal(p.streams.length, 1);
 });
 
 test("新聊天创建期间改变设置，任务沿用点击发送时的语言", async () => {

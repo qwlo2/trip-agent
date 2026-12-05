@@ -37,6 +37,9 @@ const translations = {
     preparePrompt: ["旅行前有哪些行李和交通事项需要准备？", "What should I pack and arrange for transport before my trip?"],
     older: ["加载更早的消息", "Load earlier messages"],
     hint: ["Enter 发送 · Shift + Enter 换行", "Enter to send · Shift + Enter for a new line"],
+    verifyTravel: ["请在出行前核实重要旅行信息。", "Verify important travel information before you go."],
+    bottom: ["返回底部", "Back to latest message"],
+    closeDialog: ["关闭弹窗", "Close dialog"],
     cancel: ["取消", "Cancel"],
     sidebar: ["聊天侧边栏", "Chat sidebar"],
     collapse: ["收起侧边栏", "Collapse sidebar"],
@@ -77,6 +80,7 @@ const translations = {
     copy: ["复制回答", "Copy answer"],
     copied: ["已复制", "Copied"],
     copyFailed: ["复制失败，请选择文本复制", "Copy failed. Select the text to copy it."],
+    copyUnavailable: ["浏览器无法在此页面自动复制，请选择文本复制。", "Automatic copying is unavailable on this page. Select the text to copy it."],
     thinking: ["思考过程", "Thinking"],
     thinkingGap: ["思考过程（部分思考内容缺失）", "Thinking (some content is missing)"],
     pageChanged: ["历史分页已变化，请重新加载。", "History has changed. Please reload."],
@@ -111,7 +115,7 @@ function applyLanguage() {
     for (const node of document.querySelectorAll("[data-label]")) {
         const text = t(node.dataset.label).replace("{}", () => node.dataset.value ?? "");
         node.setAttribute("aria-label", text);
-        if (node.hasAttribute("title")) node.title = text;
+        if (node.hasAttribute("title")) node.title = node.dataset.tooltip ? t(node.dataset.tooltip) : text;
     }
     $("question").placeholder = t("placeholder");
     $("title").textContent = state.sessionId ? (state.title ?? t("travelChat")) : t("untitled");
@@ -172,9 +176,26 @@ function element(tag, className, text) {
     return node;
 }
 
+function icon(name) {
+    const namespace = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(namespace, "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(namespace, "use");
+    use.setAttribute("href", "#icon-" + name);
+    svg.append(use);
+    return svg;
+}
+
+function closeSessionMenu() {
+    document.querySelector(".session-actions:popover-open")?.hidePopover();
+}
+
 function navigation(show) {
+    if (!show) closeSessionMenu();
     document.body.classList.toggle("nav-open", show);
-    $("menu").setAttribute("aria-expanded", String(show));
+    $("menu").setAttribute("aria-expanded", String(mobile.matches
+        ? show : !document.body.classList.contains("sidebar-collapsed")));
 }
 
 function renderSessions() {
@@ -185,10 +206,12 @@ function renderSessions() {
         if (item.session_id === state.sessionId) button.setAttribute("aria-current", "page");
         button.onclick = () => selectSession(item.session_id, item.name);
         const row = element("div", "session-row", "");
-        const toggle = element("button", "", "···");
+        const toggle = element("button", "icon-button session-toggle", "");
+        toggle.append(icon("more"));
         toggle.dataset.label = "actions";
         toggle.dataset.value = item.name;
         toggle.setAttribute("aria-label", t("actions").replace("{}", () => item.name));
+        toggle.title = t("actions").replace("{}", () => item.name);
         toggle.setAttribute("aria-expanded", "false");
         const actions = element("div", "session-actions", "");
         actions.popover = "auto";
@@ -198,15 +221,20 @@ function renderSessions() {
             toggle.setAttribute("aria-expanded", String(open));
             if (open) {
                 const rect = toggle.getBoundingClientRect();
-                actions.style.left = Math.max(8, rect.right - 148) + "px";
+                const width = Math.min(164, window.innerWidth - 16);
+                actions.style.left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) + "px";
                 actions.style.top = rect.bottom + 96 <= window.innerHeight
                     ? rect.bottom + "px" : Math.max(8, rect.top - 96) + "px";
             }
         };
         const rename = element("button", "", "");
-        label(rename, "rename");
+        const renameText = document.createElement("span");
+        label(renameText, "rename");
+        rename.append(icon("rename"), renameText);
         const remove = element("button", "delete", "");
-        label(remove, "delete");
+        const removeText = document.createElement("span");
+        label(removeText, "delete");
+        remove.append(icon("delete"), removeText);
         rename.onclick = () => { actions.hidePopover(); openSessionDialog(item, "rename"); };
         remove.onclick = () => { actions.hidePopover(); openSessionDialog(item, "delete"); };
         actions.append(rename, remove);
@@ -225,18 +253,31 @@ function canManageSession() {
 function openSessionDialog(item, action) {
     if (!canManageSession()) return;
     const dialog = $("session-dialog"), input = $("session-name");
+    const feedback = $("name-feedback");
     const rename = action === "rename";
     label($("dialog-title"), rename ? "renameChat" : "deleteChat");
+    if (rename) dialog.removeAttribute("aria-describedby");
+    else dialog.setAttribute("aria-describedby", "dialog-description");
     $("dialog-description").hidden = rename;
     label($("dialog-description"), "deleteNotice", item.name);
     input.hidden = !rename;
     input.value = item.name;
+    input.removeAttribute("aria-invalid");
+    feedback.hidden = true;
     label($("dialog-confirm"), rename ? "save" : "delete");
     $("dialog-confirm").className = rename ? "" : "delete";
     $("session-form").onsubmit = event => {
         event.preventDefault();
+        const name = input.value.trim();
+        if (rename && !name) {
+            label(feedback, "emptyName");
+            feedback.hidden = false;
+            input.setAttribute("aria-invalid", "true");
+            input.focus();
+            return;
+        }
         dialog.close();
-        return manageSession(item, action, input.value.trim());
+        return manageSession(item, action, name);
     };
     dialog.showModal();
     if (rename) input.select();
@@ -249,13 +290,7 @@ async function manageSession(item, action, name) {
     delete feedback.dataset.i18n;
     feedback.textContent = "";
     const id = item.session_id;
-    if (action === "rename") {
-        if (name === item.name) return;
-        if (!name) {
-            label(feedback, "emptyName");
-            return;
-        }
-    }
+    if (action === "rename" && name === item.name) return;
 
     state.sessionAction = action;
     controls();
@@ -367,11 +402,16 @@ function controls() {
     $("stop").hidden = !task;
     $("stop").disabled = !task || state.loading || state.stopping || task.status === "cancelling";
     $("new-chat").disabled = managing || state.submitting;
+    $("header-new").disabled = $("new-chat").disabled;
     $("reload").disabled = managing || state.submitting || state.loading;
 }
 
 function nearBottom(pane) {
     return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+}
+
+function updateBottomButton() {
+    $("bottom").hidden = nearBottom($("scroll"));
 }
 
 function renderMarkdown(text) {
@@ -387,17 +427,39 @@ function renderTurn(list, turn) {
     list.append(user);
     if (turn.assistant !== null) {
         const reply = document.createElement("div");
-        const copy = element("button", "copy quiet", "");
-        label(copy, "copy");
+        const copy = element("button", "copy icon-button", "");
+        copy.type = "button";
+        copy.dataset.label = "copy";
+        copy.title = t("copy");
+        copy.setAttribute("aria-label", copy.title);
+        const copyIcon = icon("copy");
+        const check = icon("check");
+        check.setAttribute("class", "icon copy-check");
+        copy.append(copyIcon, check);
+        const feedback = element("span", "copy-feedback", "");
+        feedback.setAttribute("role", "status");
+        let timer;
         copy.onclick = async () => {
+            clearTimeout(timer);
+            copy.classList.remove("copied");
+            if (!navigator.clipboard?.writeText) {
+                label(feedback, "copyUnavailable");
+                return;
+            }
             try {
                 await navigator.clipboard.writeText(turn.assistant);
-                label(copy, "copied");
+                copy.classList.toggle("copied", true);
+                label(feedback, "copied");
+                timer = setTimeout(() => {
+                    copy.classList.remove("copied");
+                    delete feedback.dataset.i18n;
+                    feedback.textContent = "";
+                }, 1800);
             } catch {
-                label(copy, "copyFailed");
+                label(feedback, "copyFailed");
             }
         };
-        reply.append(renderMarkdown(turn.assistant), copy);
+        reply.append(renderMarkdown(turn.assistant), copy, feedback);
         list.append(reply);
     } else {
         const outcome = element("div", "outcome", "");
@@ -875,14 +937,39 @@ $("stop").onclick = stop;
 const mobile = window.matchMedia("(max-width: 720px)");
 function toggleSidebar(show) {
     if (mobile.matches) navigation(show);
-    else document.body.classList.toggle("sidebar-collapsed", !show);
+    else {
+        document.body.classList.toggle("sidebar-collapsed", !show);
+        navigation(false);
+    }
     $(show ? "close-sidebar" : "menu").focus();
 }
 $("menu").onclick = () => toggleSidebar(true);
 $("close-sidebar").onclick = () => toggleSidebar(false);
-$("dialog-cancel").onclick = () => $("session-dialog").close();
-$("shade").onclick = () => navigation(false);
-document.addEventListener("keydown", event => { if (event.key === "Escape" && !$("session-dialog").open && !$("settings-dialog").open && !document.querySelector(":popover-open")) navigation(false); });
+$("header-new").onclick = $("new-chat").onclick;
+$("dialog-close").onclick = $("dialog-cancel").onclick = () => $("session-dialog").close();
+$("session-name").oninput = () => {
+    $("session-name").removeAttribute("aria-invalid");
+    $("name-feedback").hidden = true;
+};
+$("shade").onclick = () => toggleSidebar(false);
+$("sidebar-scroll").onscroll = closeSessionMenu;
+window.addEventListener("resize", closeSessionMenu);
+mobile.addEventListener("change", () => navigation(false));
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && document.body.classList.contains("nav-open") &&
+        !$("session-dialog").open && !$("settings-dialog").open && !document.querySelector(":popover-open")) {
+        toggleSidebar(false);
+    }
+});
+const pane = $("scroll");
+pane.onscroll = updateBottomButton;
+$("bottom").onclick = () => {
+    pane.scrollTop = pane.scrollHeight;
+    $("question").focus({preventScroll: true});
+    updateBottomButton();
+};
+const conversationResize = new ResizeObserver(updateBottomButton);
+for (const node of [pane, $("messages"), $("activity"), $("history-nav")]) conversationResize.observe(node);
 window.addEventListener("pagehide", closeStream);
 window.addEventListener("pageshow", event => {
     if (!event.persisted) return;
@@ -894,6 +981,7 @@ window.addEventListener("pageshow", event => {
 });
 
 $("settings").onclick = () => $("settings-dialog").showModal();
+$("header-settings").onclick = $("settings").onclick;
 $("settings-close").onclick = () => $("settings-dialog").close();
 for (const key of ["language", "theme"]) {
     $(key).value = preferences[key];

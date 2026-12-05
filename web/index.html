@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title data-i18n="page">Trip Agent · 旅行对话</title>
   <link rel="stylesheet" href="/static/style.css">
@@ -11,34 +11,61 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></symbol>
+    <symbol id="icon-sidebar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/></symbol>
+    <symbol id="icon-collapse" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14m7-9-2 2 2 2"/></symbol>
+    <symbol id="icon-new" viewBox="0 0 24 24"><path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M11 13l.5-3L18 3.5a1.8 1.8 0 0 1 2.5 2.5L14 12.5z"/></symbol>
+    <symbol id="icon-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="icon-rename" viewBox="0 0 24 24"><path d="m5 15-1 5 5-1L20 8a2.8 2.8 0 0 0-4-4zm9-9 4 4"/></symbol>
+    <symbol id="icon-delete" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M9 5.5 10 3h4l1 2.5 2 .9 2.6-.4 2 3.5-1.6 2v1l1.6 2-2 3.5-2.6-.4-2 .9-1 2.5h-4l-1-2.5-2-.9-2.6.4-2-3.5 1.6-2v-1L2.4 9.5l2-3.5L7 6.4z"/></symbol>
+    <symbol id="icon-reload" viewBox="0 0 24 24"><path d="M20 4v6h-6M20 10a8 8 0 1 0-.7 6"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="icon-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></symbol>
+    <symbol id="icon-bottom" viewBox="0 0 24 24"><path d="M12 4v13m-5-5 5 5 5-5M5 21h14"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="icon-route" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M8 6h8a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h8"/></symbol>
+    <symbol id="icon-bag" viewBox="0 0 24 24"><rect x="5" y="7" width="14" height="14" rx="2"/><path d="M9 7V4h6v3m-5 4v6m4-6v6"/></symbol>
+    <symbol id="icon-appearance" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></symbol>
+  </svg>
   <aside id="sidebar" aria-label="聊天侧边栏" data-label="sidebar">
-    <div class="brand">Trip Agent<button id="close-sidebar" class="nav-button" aria-controls="sidebar" aria-label="收起侧边栏" data-label="collapse" title="收起侧边栏">‹</button></div>
-    <button id="new-chat"><span aria-hidden="true">＋</span> <span data-i18n="newChat">新建聊天</span></button>
-    <h2 data-i18n="history">历史对话</h2>
-    <nav id="sessions" aria-label="历史对话" data-label="history"></nav>
+    <div class="sidebar-header">
+      <div class="brand"><svg class="icon" aria-hidden="true"><use href="#icon-compass"></use></svg><span>Trip Agent</span></div>
+      <button id="close-sidebar" class="icon-button" type="button" aria-label="收起侧边栏" data-label="collapse" title="收起侧边栏" aria-controls="sidebar"><svg class="icon" aria-hidden="true"><use href="#icon-collapse"></use></svg></button>
+    </div>
+    <button id="new-chat" class="sidebar-button" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-new"></use></svg><span data-i18n="newChat">新建聊天</span></button>
+    <h2 id="history-heading" data-i18n="history">历史对话</h2>
+    <div id="sidebar-scroll">
+      <nav id="sessions" aria-labelledby="history-heading"></nav>
+      <button id="more" class="quiet" type="button" hidden data-i18n="more">加载更多</button>
+    </div>
     <div id="session-feedback" role="status"></div>
-    <button id="more" class="quiet" hidden data-i18n="more">加载更多</button>
-    <div class="sidebar-bottom"><button id="settings" data-i18n="settings">设置</button>
-    <footer><span id="service" role="status" data-i18n="connecting">正在连接</span><button id="reload" class="quiet" data-i18n="reload">重新加载</button></footer></div>
-  </aside>
-  <button id="shade" aria-label="关闭侧边栏" data-label="closeSidebar" tabindex="-1"></button>
-  <main>
-    <header>
-      <button id="menu" class="nav-button" aria-controls="sidebar" aria-expanded="false" aria-label="打开会话列表" data-label="openSidebar">☰</button>
-      <strong>Trip Agent</strong>
-      <span id="title">新聊天</span>
-    </header>
-    <section id="scroll" aria-label="聊天记录" data-label="messages">
-      <div id="welcome">
-        <h1 data-i18n="welcome">这次，想去哪里？</h1>
-        <div id="ideas">
-          <button data-prompt="planPrompt"><span data-i18n="plan">规划行程</span> <span>↗</span></button>
-          <button data-prompt="discoverPrompt"><span data-i18n="discover">寻找目的地</span> <span>↗</span></button>
-          <button data-prompt="preparePrompt"><span data-i18n="prepare">出行准备</span> <span>↗</span></button>
-        </div>
+    <footer class="sidebar-footer">
+      <button id="settings" class="sidebar-button" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg><span id="settings-label" data-i18n="settings">设置</span></button>
+      <div class="service-row">
+        <span id="service" role="status" data-i18n="connecting">正在连接</span>
+        <button id="reload" class="icon-button" type="button" aria-label="重新加载" data-label="reload" title="重新加载"><svg class="icon" aria-hidden="true"><use href="#icon-reload"></use></svg></button>
       </div>
+    </footer>
+  </aside>
+  <button id="shade" type="button" aria-label="关闭侧边栏" data-label="closeSidebar" tabindex="-1"></button>
+  <main>
+    <header class="main-header">
+      <button id="menu" class="icon-button" type="button" aria-label="打开会话列表" data-label="openSidebar" title="打开会话列表" aria-controls="sidebar" aria-expanded="true"><svg class="icon" aria-hidden="true"><use href="#icon-sidebar"></use></svg></button>
+      <button id="header-new" class="icon-button" type="button" aria-label="新建聊天" data-label="newChat" title="新建聊天"><svg class="icon" aria-hidden="true"><use href="#icon-new"></use></svg></button>
+      <div class="header-brand"><svg class="icon" aria-hidden="true"><use href="#icon-compass"></use></svg><strong>Trip Agent</strong></div>
+      <span id="title">新聊天</span>
+      <button id="header-settings" class="icon-button" type="button" aria-label="设置" data-label="settings" title="设置"><svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg></button>
+    </header>
+    <div id="welcome" class="column">
+      <h1 data-i18n="welcome">这次，想去哪里？</h1>
+    </div>
+    <section id="scroll" aria-label="聊天记录" data-label="messages">
       <div id="history-nav" class="column" hidden>
-        <button id="older" class="quiet" data-i18n="older">加载更早的消息</button>
+        <button id="older" class="quiet" type="button" data-i18n="older">加载更早的消息</button>
         <span id="older-feedback" role="status"></span>
       </div>
       <div id="messages" class="column"></div>
@@ -46,22 +73,32 @@
     </section>
     <div class="composer-area column">
       <div id="feedback" role="status" aria-live="polite"></div>
-      <button class="quiet" id="retry" hidden data-i18n="reload">重新加载</button>
+      <button class="quiet" id="retry" type="button" hidden data-i18n="reload">重新加载</button>
       <form id="composer">
-        <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题" data-label="question"></textarea>
+        <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题" data-label="question" data-tooltip="hint" title="Enter 发送 · Shift + Enter 换行"></textarea>
         <div class="actions">
-          <span data-i18n="hint">Enter 发送 · Shift + Enter 换行</span>
-          <button id="send" type="submit" aria-label="发送问题" data-label="send" title="发送问题" disabled>↑</button>
-          <button id="stop" type="button" aria-label="停止生成" data-label="stop" title="停止生成" hidden>■</button>
+          <button id="bottom" class="icon-button" type="button" aria-label="返回底部" data-label="bottom" title="返回底部" hidden><svg class="icon" aria-hidden="true"><use href="#icon-bottom"></use></svg></button>
+          <button id="send" class="icon-button" type="submit" aria-label="发送问题" data-label="send" title="发送问题" disabled><svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg></button>
+          <button id="stop" class="icon-button" type="button" aria-label="停止生成" data-label="stop" title="停止生成" hidden><svg class="icon" aria-hidden="true"><use href="#icon-stop"></use></svg></button>
         </div>
       </form>
+      <div id="ideas">
+        <button type="button" data-prompt="planPrompt"><svg class="icon" aria-hidden="true"><use href="#icon-route"></use></svg><span data-i18n="plan">规划行程</span></button>
+        <button type="button" data-prompt="discoverPrompt"><svg class="icon" aria-hidden="true"><use href="#icon-compass"></use></svg><span data-i18n="discover">寻找目的地</span></button>
+        <button type="button" data-prompt="preparePrompt"><svg class="icon" aria-hidden="true"><use href="#icon-bag"></use></svg><span data-i18n="prepare">出行准备</span></button>
+      </div>
     </div>
+    <p class="travel-note column" data-i18n="verifyTravel">请在出行前核实重要旅行信息。</p>
   </main>
   <dialog id="session-dialog" aria-labelledby="dialog-title">
     <form id="session-form" method="dialog">
-      <h2 id="dialog-title"></h2>
+      <header class="dialog-header">
+        <h2 id="dialog-title"></h2>
+        <button id="dialog-close" class="icon-button" type="button" aria-label="关闭弹窗" data-label="closeDialog" title="关闭弹窗"><svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+      </header>
       <p id="dialog-description"></p>
-      <input id="session-name" aria-label="聊天名称" data-label="chatName" autocomplete="off">
+      <input id="session-name" aria-label="聊天名称" data-label="chatName" aria-describedby="name-feedback" autocomplete="off">
+      <p id="name-feedback" role="status" hidden></p>
       <div class="dialog-actions">
         <button id="dialog-cancel" type="button" data-i18n="cancel">取消</button>
         <button id="dialog-confirm" type="submit"></button>
@@ -69,13 +106,29 @@
     </form>
   </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
-    <header><h2 id="settings-title" data-i18n="settings">设置</h2>
-      <button id="settings-close" class="nav-button" aria-label="关闭设置" data-label="closeSettings">×</button></header>
-    <h3 data-i18n="appearance">外观</h3>
-    <label><span data-i18n="theme">主题</span>
-      <select id="theme"><option value="light" data-i18n="light">浅色</option><option value="dark" data-i18n="dark">深色</option><option value="system" data-i18n="system">跟随系统</option></select></label>
-    <label><span data-i18n="language">语言</span>
-      <select id="language"><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option></select></label>
+    <header class="dialog-header">
+      <h2 id="settings-title" data-i18n="settings">设置</h2>
+      <button id="settings-close" class="icon-button" type="button" aria-label="关闭设置" data-label="closeSettings" title="关闭设置"><svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+    </header>
+    <div class="settings-layout">
+      <div class="settings-category"><svg class="icon" aria-hidden="true"><use href="#icon-appearance"></use></svg><span data-i18n="appearance">外观</span></div>
+      <section aria-labelledby="appearance-title">
+        <h3 id="appearance-title" data-i18n="appearance">外观</h3>
+        <label><span data-i18n="theme">主题</span>
+          <select id="theme">
+            <option value="light" data-i18n="light">浅色</option>
+            <option value="dark" data-i18n="dark">深色</option>
+            <option value="system" data-i18n="system">跟随系统</option>
+          </select>
+        </label>
+        <label><span data-i18n="language">语言</span>
+          <select id="language">
+            <option value="zh-CN" lang="zh-CN">简体中文</option>
+            <option value="en" lang="en">English</option>
+          </select>
+        </label>
+      </section>
+    </div>
   </dialog>
 </body>
 </html>
