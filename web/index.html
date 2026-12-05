@@ -12,7 +12,7 @@
 </head>
 <body>
   <aside id="sidebar" aria-label="聊天侧边栏">
-    <div class="brand"><span class="compass" aria-hidden="true"></span>Trip Agent</div>
+    <div class="brand">Trip Agent<button id="close-sidebar" class="nav-button" aria-controls="sidebar" aria-label="收起侧边栏" title="收起侧边栏">‹</button></div>
     <button id="new-chat"><span aria-hidden="true">＋</span> 新建聊天</button>
     <h2>历史对话</h2>
     <nav id="sessions" aria-label="历史对话"></nav>
@@ -23,15 +23,13 @@
   <button id="shade" aria-label="关闭侧边栏" tabindex="-1"></button>
   <main>
     <header>
-      <button id="menu" aria-controls="sidebar" aria-expanded="false" aria-label="打开会话列表">☰</button>
-      <span class="workspace">旅行对话</span><span class="divider" aria-hidden="true">/</span>
-      <strong id="title">新聊天</strong>
+      <button id="menu" class="nav-button" aria-controls="sidebar" aria-expanded="false" aria-label="打开会话列表">☰</button>
+      <strong>Trip Agent</strong>
+      <span id="title">新聊天</span>
     </header>
     <section id="scroll" aria-label="聊天记录">
       <div id="welcome">
-        <span class="compass large" aria-hidden="true"></span>
         <h1>这次，想去哪里？</h1>
-        <p>告诉我目的地、旅行天数，或从一个问题开始。</p>
         <div id="ideas">
           <button data-prompt="帮我规划杭州三日游。">规划行程 <span>↗</span></button>
           <button data-prompt="我想周末出发，有哪些目的地值得一去？">寻找目的地 <span>↗</span></button>
@@ -43,19 +41,31 @@
         <span id="older-feedback" role="status"></span>
       </div>
       <div id="messages" class="column"></div>
+      <div id="activity" class="column" role="status" hidden></div>
     </section>
     <div class="composer-area column">
       <div id="feedback" role="status" aria-live="polite"></div>
       <button class="quiet" id="retry" hidden>重新加载</button>
       <form id="composer">
-        <textarea id="question" rows="1" placeholder="输入你的旅行问题…" aria-label="旅行问题"></textarea>
+        <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题"></textarea>
         <div class="actions">
           <span>Enter 发送 · Shift + Enter 换行</span>
           <button id="send" type="submit" aria-label="发送问题" title="发送问题" disabled>↑</button>
-          <button id="stop" type="button" hidden>■ 停止生成</button>
+          <button id="stop" type="button" aria-label="停止生成" title="停止生成" hidden>■</button>
         </div>
       </form>
     </div>
   </main>
+  <dialog id="session-dialog" aria-labelledby="dialog-title">
+    <form id="session-form" method="dialog">
+      <h2 id="dialog-title"></h2>
+      <p id="dialog-description"></p>
+      <input id="session-name" aria-label="聊天名称" autocomplete="off">
+      <div class="dialog-actions">
+        <button id="dialog-cancel" type="button">取消</button>
+        <button id="dialog-confirm" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

@@ -17,7 +17,14 @@ class Element {
     dataset = {};
     value = "";
     style = {};
-    classList = {toggle() {}, remove() {}};
+    classes = new Set();
+    classList = {toggle: (key, on) => on ? this.classes.add(key) : this.classes.delete(key),
+        contains: key => this.classes.has(key), remove: key => this.classes.delete(key)};
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    hidePopover() { this.onbeforetoggle({newState: "closed"}); }
+    focus() {}
+    select() {}
     get firstElementChild() { return this.children[0]; }
     getBoundingClientRect() { return {top: 0}; }
     prepend(fragment) { this.children.unshift(...fragment.children); }
@@ -62,7 +69,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
         close() { this.closed = true; }
     }
     const ctx = vm.createContext({
-        EventSource,
+        EventSource, matchMedia: () => ({matches: false}),
         document: {
             body: new Element(), addEventListener() {},
             getElementById: id => elements.get(id) ?? messages().find(node => node.id === id),
@@ -501,13 +508,48 @@ test("旧页失败或不相邻时允许重试和发送；未知 POST 结果恢�
     assert.equal(p.elements.get("older-feedback").textContent, "");
 });
 
+function confirmDialog(p) {
+    return p.elements.get("session-form").onsubmit({preventDefault() {}});
+}
+
+test("侧栏切换保留活动消息，输入法期间回车不提交", async () => {
+    const p = await page(), source = p.state.source, reply = p.reply();
+    const body = p.ctx.document.body;
+    p.elements.get("close-sidebar").onclick();
+    assert.ok(body.classList.contains("sidebar-collapsed"));
+    p.ctx.navigation(false);
+    assert.ok(body.classList.contains("sidebar-collapsed"));
+    p.elements.get("menu").onclick();
+    assert.equal(body.classList.contains("sidebar-collapsed"), false);
+    vm.runInContext("mobile.matches = true", p.ctx);
+    p.elements.get("menu").onclick();
+    assert.ok(body.classList.contains("nav-open"));
+    p.elements.get("shade").onclick();
+    assert.equal(body.classList.contains("nav-open"), false);
+    assert.equal(p.state.source, source);
+    assert.equal(p.reply(), reply);
+    let sends = 0;
+    p.elements.get("composer").requestSubmit = () => sends++;
+    for (const props of [{isComposing: true}, {keyCode: 229}, {shiftKey: true}, {}]) {
+        p.elements.get("question").onkeydown({key: "Enter", preventDefault() {}, ...props});
+    }
+    assert.equal(sends, 1);
+    p.step(1);
+    assert.equal(p.elements.get("activity").textContent, "正在生成回答");
+    assert.equal(p.elements.get("feedback").textContent, "");
+    const input = p.elements.get("question");
+    assert.ok(p.elements.get("welcome").hidden);
+    p.ctx.resetView(null, "新聊天");
+    assert.equal(p.elements.get("welcome").hidden, false);
+    assert.equal(p.elements.get("question"), input);
+});
+
 test("会话菜单独立操作，重命名保留聊天节点与连接", async () => {
     const p = await page();
     p.state.sessions.push({session_id: "b", name: "B"});
     p.ctx.renderSessions();
     const rows = () => p.elements.get("sessions").children;
-    let calls = 0, input = null;
-    p.ctx.prompt = (_, original) => { assert.equal(original, "旅行"); return input; };
+    let calls = 0;
     p.routes.set("/sessions/a/name", options => {
         calls++;
         assert.equal(options.method, "PATCH");
@@ -518,22 +560,33 @@ test("会话菜单独立操作，重命名保留聊天节点与连接", async ()
     p.step(1); p.think("改名前");
     const reasoning = p.panel();
     const [, toggle, actions] = rows()[0].children;
-    toggle.onclick();
-    assert.equal(actions.hidden, false);
+    assert.equal(toggle.popoverTargetElement, actions);
+    assert.equal(actions.popover, "auto");
     assert.equal(p.state.version, version);
-    for (input of [null, " ", "旅行"]) await actions.children[0].onclick();
-    p.ctx.confirm = () => false;
-    await actions.children[1].onclick();
+    const dialog = p.elements.get("session-dialog"), input = p.elements.get("session-name");
+    for (const value of [null, " ", "旅行"]) {
+        actions.children[0].onclick();
+        assert.equal(dialog.open, true);
+        assert.equal(input.value, "旅行");
+        if (value === null) p.elements.get("dialog-cancel").onclick();
+        else { input.value = value; await confirmDialog(p); }
+        assert.equal(dialog.open, false);
+    }
+    actions.children[1].onclick();
+    assert.match(p.elements.get("dialog-description").textContent, /旅行.*不可撤销/);
+    p.elements.get("dialog-cancel").onclick();
     assert.equal(calls, 0);
     assert.equal(p.state.sessionId, "a");
-    input = "  杭州 ";
-    await actions.children[0].onclick();
+    actions.children[0].onclick();
+    input.value = "  杭州 ";
+    await confirmDialog(p);
     assert.equal(calls, 1);
     assert.equal(rows()[0].firstChild.textContent, "保存的名称");
     assert.equal(p.elements.get("title").textContent, "保存的名称");
-    p.ctx.prompt = () => "新 B";
     p.routes.set("/sessions/b/name", () => response({name: "新 B"}));
-    await rows()[1].children[2].firstChild.onclick();
+    rows()[1].children[2].firstChild.onclick();
+    input.value = "新 B";
+    await confirmDialog(p);
     p.think("后");
     assert.equal(p.panel(), reasoning);
     assert.equal(reasoning.lastElementChild.firstChild.data, "改名前后");
@@ -541,6 +594,23 @@ test("会话菜单独立操作，重命名保留聊天节点与连接", async ()
     assert.equal(p.state.source, source);
     assert.equal(p.reply(), node);
     assert.equal(p.state.version, version);
+});
+
+test("确认弹窗时复查目录和会话身份，读取历史期间仍可切换", async () => {
+    const p = await page();
+    let requests = 0;
+    p.routes.set("/sessions/a", () => { requests++; return response(null, 204); });
+    p.ctx.openSessionDialog(p.state.sessions[0], "delete");
+    p.state.loading = true;
+    p.ctx.controls();
+    assert.equal(p.elements.get("sessions").inert, false);
+    await confirmDialog(p);
+    p.state.loading = false;
+    p.ctx.openSessionDialog(p.state.sessions[0], "delete");
+    p.state.sessions = [];
+    await confirmDialog(p);
+    assert.equal(requests, 0);
+    assert.equal(p.state.sessionAction, null);
 });
 
 test("删除其他会话重置目录游标，管理期间继续接收 SSE", async () => {
@@ -551,14 +621,14 @@ test("删除其他会话重置目录游标，管理期间继续接收 SSE", asyn
     p.state.more = true;
     const node = p.reply(), source = p.state.source, history = p.state.history;
     p.step(1);
-    p.ctx.confirm = () => true;
     let release, calls = 0;
     p.routes.set("/sessions/b", options => {
         assert.equal(options.method, "DELETE");
         calls++;
         return new Promise(r => {release = r;});
     });
-    const pending = p.ctx.manageSession(other, "delete");
+    p.ctx.openSessionDialog(other, "delete");
+    const pending = confirmDialog(p);
     await p.ctx.manageSession(other, "delete");
     await p.ctx.selectSession("b", "B");
     await p.ctx.refresh();
@@ -589,14 +659,14 @@ test("当前会话删除结果按 ID 确认，保留安全错误", async () => {
     for (const [status, lookup, removed] of [[204, 0, true], [404, 0, true], [409, 0, false],
         [500, 200, false], [500, 404, true], [500, 409, false]]) {
         const p = await page();
-        p.ctx.confirm = () => true;
         const detail = status === 500 ? "清理失败" : "会话占用或不存在";
         let probes = 0, deletes = 0;
         p.routes.set("/sessions/a", () => { deletes++; return response({detail}, status); });
         p.routes.set("/sessions/a/messages?limit=1", () => { probes++; return response({}, lookup); });
         p.routes.set("/sessions?limit=25&offset=0", () => response([{session_id: "b", name: "B"}]));
         p.state.retry = "load";
-        await p.ctx.manageSession(p.state.sessions[0], "delete");
+        p.ctx.openSessionDialog(p.state.sessions[0], "delete");
+        await confirmDialog(p);
         assert.equal(deletes, 1);
         assert.equal(probes, Number(status === 500));
         assert.equal(p.state.sessionId, removed ? null : "a");
@@ -610,7 +680,6 @@ test("当前会话删除结果按 ID 确认，保留安全错误", async () => {
 
 test("删除确认后目录重载失败也不能恢复旧项", async () => {
     const p = await page();
-    p.ctx.confirm = () => true;
     let stale;
     const url = "/sessions?limit=25&offset=0";
     p.routes.set(url, () => new Promise(r => {stale = r;}));
@@ -619,7 +688,8 @@ test("删除确认后目录重载失败也不能恢复旧项", async () => {
     await p.ctx.loadSessions(true);
     p.routes.set(url, () => response({}, 500));
     p.routes.set("/sessions/a", () => response(null, 204));
-    await p.ctx.manageSession(p.state.sessions[0], "delete");
+    p.ctx.openSessionDialog(p.state.sessions[0], "delete");
+    await confirmDialog(p);
     stale(response([{session_id: "a", name: "旅行"}]));
     await pending;
     assert.equal(p.state.sessions.length, 0);

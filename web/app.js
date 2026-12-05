@@ -74,15 +74,22 @@ function renderSessions() {
         toggle.setAttribute("aria-label", item.name + "的操作");
         toggle.setAttribute("aria-expanded", "false");
         const actions = element("div", "session-actions", "");
-        actions.hidden = true;
-        toggle.onclick = () => {
-            actions.hidden = !actions.hidden;
-            toggle.setAttribute("aria-expanded", String(!actions.hidden));
+        actions.popover = "auto";
+        toggle.popoverTargetElement = actions;
+        actions.onbeforetoggle = event => {
+            const open = event.newState === "open";
+            toggle.setAttribute("aria-expanded", String(open));
+            if (open) {
+                const rect = toggle.getBoundingClientRect();
+                actions.style.left = Math.max(8, rect.right - 148) + "px";
+                actions.style.top = rect.bottom + 96 <= window.innerHeight
+                    ? rect.bottom + "px" : Math.max(8, rect.top - 96) + "px";
+            }
         };
         const rename = element("button", "", "重命名");
         const remove = element("button", "delete", "删除");
-        rename.onclick = () => manageSession(item, "rename");
-        remove.onclick = () => manageSession(item, "delete");
+        rename.onclick = () => { actions.hidePopover(); openSessionDialog(item, "rename"); };
+        remove.onclick = () => { actions.hidePopover(); openSessionDialog(item, "delete"); };
         actions.append(rename, remove);
         row.append(button, toggle, actions);
         list.append(row);
@@ -92,20 +99,43 @@ function renderSessions() {
     controls();
 }
 
-async function manageSession(item, action) {
-    if (state.sessionAction || state.listBusy || state.loading || state.submitting) return;
+function canManageSession() {
+    return !(state.sessionAction || state.listBusy || state.loading || state.submitting);
+}
+
+function openSessionDialog(item, action) {
+    if (!canManageSession()) return;
+    const dialog = $("session-dialog"), input = $("session-name");
+    const rename = action === "rename";
+    $("dialog-title").textContent = rename ? "重命名聊天" : "删除聊天？";
+    $("dialog-description").hidden = rename;
+    $("dialog-description").textContent = rename ? "" : "将删除「" + item.name + "」及其聊天记录。此操作不可撤销。";
+    input.hidden = !rename;
+    input.value = item.name;
+    $("dialog-confirm").textContent = rename ? "保存" : "删除";
+    $("dialog-confirm").className = rename ? "" : "delete";
+    $("session-form").onsubmit = event => {
+        event.preventDefault();
+        dialog.close();
+        return manageSession(item, action, input.value.trim());
+    };
+    dialog.showModal();
+    if (rename) input.select();
+    else $("dialog-cancel").focus();
+}
+
+async function manageSession(item, action, name) {
+    if (!canManageSession() || !state.sessions.includes(item)) return;
     const feedback = $("session-feedback");
     feedback.textContent = "";
     const id = item.session_id;
-    let name;
     if (action === "rename") {
-        name = window.prompt("新的会话名称", item.name)?.trim();
-        if (name === undefined || name === item.name) return;
+        if (name === item.name) return;
         if (!name) {
             feedback.textContent = "请输入会话名称。";
             return;
         }
-    } else if (!window.confirm("确定删除该会话及其聊天记录？此操作无法撤销。")) return;
+    }
 
     state.sessionAction = action;
     controls();
@@ -185,13 +215,19 @@ function resizeInput() {
 function controls() {
     const task = state.task;
     const managing = state.sessionAction !== null;
-    $("sessions").inert = managing || state.loading || state.listBusy || state.submitting;
+    $("welcome").hidden = Boolean(state.history.length || task || state.incomplete !== null ||
+        state.loading || state.submitting || state.error || state.phase);
+    $("sessions").inert = managing || state.submitting;
     $("more").disabled = managing || state.listBusy || state.submitting || state.loading;
     $("history-nav").hidden = state.nextPosition === null;
     $("older").disabled = !!state.olderRequest || state.loading || state.submitting;
     $("older").textContent = state.olderRequest ? "正在加载…" : "加载更早的消息";
     const orphan = state.incomplete !== null && !(task?.kind === "turn" && task.turn === state.incomplete);
-    const notes = [state.error, state.phase, orphan ? "历史中有未闭合的轮次 " + state.incomplete : ""];
+    const activity = $("activity");
+    const phase = task?.kind === "turn" ? state.phase : "";
+    activity.hidden = !phase;
+    if (activity.textContent !== phase) activity.textContent = phase;
+    const notes = [state.error, phase ? "" : state.phase, orphan ? "历史中有未闭合的轮次 " + state.incomplete : ""];
     const text = notes.filter(Boolean).join("\n");
     if ($("feedback").textContent !== text) $("feedback").textContent = text;
     $("feedback").classList.toggle("error", Boolean(state.error));
@@ -280,7 +316,6 @@ function render(scroll = "near", task = state.task) {
             list.append(reply);
         }
     }
-    $("welcome").hidden = Boolean(state.history.length || task || state.incomplete !== null || state.loading || state.error);
     $("messages").replaceChildren(list);
     $("title").textContent = state.title;
     controls();
@@ -707,9 +742,17 @@ $("retry").onclick = async () => {
     finally { if (v === state.version) { state.loading = false; controls(); } }
 };
 $("stop").onclick = stop;
-$("menu").onclick = () => navigation(!document.body.classList.contains("nav-open"));
+const mobile = window.matchMedia("(max-width: 720px)");
+function toggleSidebar(show) {
+    if (mobile.matches) navigation(show);
+    else document.body.classList.toggle("sidebar-collapsed", !show);
+    $(show ? "close-sidebar" : "menu").focus();
+}
+$("menu").onclick = () => toggleSidebar(true);
+$("close-sidebar").onclick = () => toggleSidebar(false);
+$("dialog-cancel").onclick = () => $("session-dialog").close();
 $("shade").onclick = () => navigation(false);
-document.addEventListener("keydown", event => { if (event.key === "Escape") navigation(false); });
+document.addEventListener("keydown", event => { if (event.key === "Escape" && !$("session-dialog").open && !document.querySelector(":popover-open")) navigation(false); });
 window.addEventListener("pagehide", closeStream);
 window.addEventListener("pageshow", event => {
     if (!event.persisted) return;

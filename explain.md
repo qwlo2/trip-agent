@@ -50,7 +50,7 @@ memmory
             ui展示：
                 采用保留json+原始delta，在web层提取answer
 
-            对象：思维链和正文采用同一套框架，思维链一定在正文前，因此deque+event不会冲突
+            对象：推理和正文共用 TaskEventBuffer，通过不同事件类型区分。缓冲区操作在同一 Event Loop 中执行，同步 publish 不发生协程切换，因此无需为两种 Delta 增加独立缓冲区或互斥锁。
 
     接入FastAPI：
           （这里将服务器进行了拆分，分为三个部分，网络服务层，Web 应用层，实际业务
