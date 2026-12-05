@@ -45,18 +45,15 @@
     <div id="session-feedback" role="status"></div>
     <footer class="sidebar-footer">
       <button id="settings" class="sidebar-button" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg><span id="settings-label" data-i18n="settings">设置</span></button>
-      <div class="service-row">
-        <span id="service" role="status" data-i18n="connecting">正在连接</span>
-        <button id="reload" class="icon-button" type="button" aria-label="重新加载" data-label="reload" title="重新加载"><svg class="icon" aria-hidden="true"><use href="#icon-reload"></use></svg></button>
-      </div>
     </footer>
+    <div id="sidebar-resize" aria-hidden="true"></div>
   </aside>
   <button id="shade" type="button" aria-label="关闭侧边栏" data-label="closeSidebar" tabindex="-1"></button>
   <main>
     <header class="main-header">
       <button id="menu" class="icon-button" type="button" aria-label="打开会话列表" data-label="openSidebar" title="打开会话列表" aria-controls="sidebar" aria-expanded="true"><svg class="icon" aria-hidden="true"><use href="#icon-sidebar"></use></svg></button>
       <button id="header-new" class="icon-button" type="button" aria-label="新建聊天" data-label="newChat" title="新建聊天"><svg class="icon" aria-hidden="true"><use href="#icon-new"></use></svg></button>
-      <div class="header-brand"><svg class="icon" aria-hidden="true"><use href="#icon-compass"></use></svg><strong>Trip Agent</strong></div>
+      <strong class="header-brand">Trip Agent</strong>
       <span id="title">新聊天</span>
       <button id="header-settings" class="icon-button" type="button" aria-label="设置" data-label="settings" title="设置"><svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg></button>
     </header>
@@ -72,12 +69,12 @@
       <div id="activity" class="column" role="status" hidden></div>
     </section>
     <div class="composer-area column">
+      <button id="bottom" class="icon-button" type="button" aria-label="返回底部" data-label="bottom" title="返回底部" hidden><svg class="icon" aria-hidden="true"><use href="#icon-bottom"></use></svg></button>
       <div id="feedback" role="status" aria-live="polite"></div>
       <button class="quiet" id="retry" type="button" hidden data-i18n="reload">重新加载</button>
       <form id="composer">
         <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题" data-label="question" data-tooltip="hint" title="Enter 发送 · Shift + Enter 换行"></textarea>
         <div class="actions">
-          <button id="bottom" class="icon-button" type="button" aria-label="返回底部" data-label="bottom" title="返回底部" hidden><svg class="icon" aria-hidden="true"><use href="#icon-bottom"></use></svg></button>
           <button id="send" class="icon-button" type="submit" aria-label="发送问题" data-label="send" title="发送问题" disabled><svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg></button>
           <button id="stop" class="icon-button" type="button" aria-label="停止生成" data-label="stop" title="停止生成" hidden><svg class="icon" aria-hidden="true"><use href="#icon-stop"></use></svg></button>
         </div>
@@ -129,6 +126,9 @@
         </label>
       </section>
     </div>
+    <footer class="settings-footer">
+      <button id="reload" class="quiet" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-reload"></use></svg><span id="reload-label" data-i18n="reload">重新加载</span></button>
+    </footer>
   </dialog>
 </body>
 </html>

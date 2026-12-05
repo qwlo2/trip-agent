@@ -16,7 +16,7 @@ class Element {
     children = [];
     dataset = {};
     value = "";
-    style = {};
+    style = {setProperty(key, value) { this[key] = value; }};
     set textContent(value) { this.children = []; this.ownText = value; }
     get textContent() {
         return (this.ownText ?? "") + this.children.map(n => typeof n === "string" ? n : n.textContent ?? n.data ?? "").join("");
@@ -252,6 +252,29 @@ test("断开、手动重连、刷新与切换会话", async () => {
     await p.ctx.selectSession("a", "会话 A");
     replay();
     assert.equal(p.text(), "重放");
+});
+
+test("从设置重新加载，健康检查失败时通过对话区重试", async () => {
+    const p = await page();
+    const dialog = p.elements.get("settings-dialog");
+    const retry = p.elements.get("retry");
+    let healthChecks = 0;
+    p.routes.set("/health", () => {
+        healthChecks++;
+        return healthChecks === 1
+            ? response({detail: "服务暂不接受新操作"}, 503)
+            : response({status: "running"});
+    });
+    p.elements.get("settings").onclick();
+    await p.elements.get("reload").onclick();
+    assert.equal(dialog.open, false);
+    assert.equal(p.elements.has("service"), false);
+    assert.equal(p.elements.get("feedback").textContent, "服务暂不接受新操作");
+    assert.equal(retry.hidden, false);
+    await retry.onclick();
+    assert.equal(healthChecks, 2);
+    assert.equal(p.elements.get("feedback").textContent, "");
+    assert.equal(retry.hidden, true);
 });
 
 test("取消失败可继续生成，服务器确认后等待真实终态", async () => {
@@ -580,6 +603,37 @@ test("侧栏切换保留活动消息，输入法期间回车不提交", async ()
     assert.equal(p.elements.get("question"), input);
 });
 
+test("侧栏拖拽在释放时保存宽度，保留流连接和活动消息", async () => {
+    const p = await page();
+    const sidebar = p.elements.get("sidebar"), handle = p.elements.get("sidebar-resize");
+    const key = "trip-agent.sidebarWidth", width = "--desktop-sidebar-width";
+    const source = p.state.source, reply = p.reply();
+    const body = p.ctx.document.body;
+    sidebar.getBoundingClientRect = () => ({width: Number.parseFloat(sidebar.style[width]) || 260});
+    handle.setPointerCapture = id => { assert.equal(id, 1); };
+    const pointer = {button: 0, pointerType: "mouse", pointerId: 1, clientX: 260, preventDefault() {}};
+    handle.onpointerdown({...pointer, button: 2});
+    assert.equal(body.classList.contains("sidebar-resizing"), false);
+    handle.onpointerdown(pointer);
+    handle.onpointermove({...pointer, clientX: 350});
+    assert.equal(sidebar.style[width], "350px");
+    assert.equal(body.classList.contains("sidebar-resizing"), true);
+    assert.equal(p.storage.has(key), false);
+    handle.onpointerup(pointer);
+    handle.onlostpointercapture(pointer);
+    assert.equal(body.classList.contains("sidebar-resizing"), false);
+    assert.equal(p.storage.get(key), "350");
+    assert.equal(p.state.source, source);
+    assert.equal(p.reply(), reply);
+
+    handle.onpointerdown({...pointer, clientX: 350});
+    handle.onpointermove({...pointer, clientX: 400});
+    handle.onlostpointercapture(pointer);
+    assert.equal(sidebar.style[width], "350px");
+    const restored = await page({storage: p.storage});
+    assert.equal(restored.elements.get("sidebar").style[width], "350px");
+});
+
 test("会话菜单独立操作，重命名保留聊天节点与连接", async () => {
     const p = await page();
     p.state.sessions.push({session_id: "b", name: "B"});
@@ -770,7 +824,7 @@ test("外观和语言即时更新，保留草稿、流式节点和用户内容",
     assert.equal(p.elements.get("question").placeholder, "Ask a travel question");
     assert.equal(p.elements.get("stop")["aria-label"], "Stop generating");
     assert.equal(p.elements.get("activity").textContent, "Generating response");
-    assert.equal(p.elements.get("service").textContent, "Connected");
+    assert.equal(p.elements.get("reload-label").textContent, "Reload");
     assert.equal(p.elements.get("title").textContent, "旅行");
     assert.equal(p.elements.get("question").value, "草稿");
     assert.equal(p.panel(), panel);

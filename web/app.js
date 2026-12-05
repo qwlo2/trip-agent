@@ -26,7 +26,6 @@ const translations = {
     untitled: ["新聊天", "New chat"],
     history: ["历史对话", "Chat history"],
     more: ["加载更多", "Load more"],
-    connecting: ["正在连接", "Connecting"],
     reload: ["重新加载", "Reload"],
     welcome: ["这次，想去哪里？", "Where would you like to go?"],
     plan: ["规划行程", "Plan a trip"],
@@ -85,9 +84,6 @@ const translations = {
     thinkingGap: ["思考过程（部分思考内容缺失）", "Thinking (some content is missing)"],
     pageChanged: ["历史分页已变化，请重新加载。", "History has changed. Please reload."],
     disconnected: ["实时连接已断开。", "Live connection lost."],
-    online: ["服务已连接", "Connected"],
-    notReady: ["服务未就绪", "Service not ready"],
-    offline: ["连接异常", "Connection error"],
     travelChat: ["旅行会话", "Travel chat"],
 };
 const preferencesKey = "trip-agent.preferences";
@@ -801,10 +797,8 @@ async function refresh() {
     state.error = state.phase = state.retry = "";
     controls();
     try {
-        const health = await request("/health");
+        await request("/health");
         if (v !== state.version) return;
-        label($("service"), health.status === "running" ? "online" : "notReady");
-        $("service").classList.toggle("online", health.status === "running");
         await loadSessions(true);
         if (v !== state.version) return;
         if (state.sessionId) {
@@ -818,8 +812,6 @@ async function refresh() {
         }
     } catch (error) {
         if (v !== state.version) return;
-        label($("service"), "offline");
-        $("service").classList.remove("online");
         if (error.status === 404 && state.sessionId) resetView(null, t("untitled"));
         else problem(error);
     } finally {
@@ -924,7 +916,11 @@ $("more").onclick = async () => {
     catch (error) { if (v === state.version) problem(error); }
 };
 $("older").onclick = loadOlderHistory;
-$("reload").onclick = refresh;
+$("reload").onclick = () => {
+    $("settings-dialog").close();
+    if (document.body.classList.contains("nav-open")) toggleSidebar(false);
+    return refresh();
+};
 $("retry").onclick = async () => {
     if (state.retry !== "connect" || !state.task) return refresh();
     const v = state.version;
@@ -955,6 +951,48 @@ $("shade").onclick = () => toggleSidebar(false);
 $("sidebar-scroll").onscroll = closeSessionMenu;
 window.addEventListener("resize", closeSessionMenu);
 mobile.addEventListener("change", () => navigation(false));
+
+const sidebar = $("sidebar");
+const sidebarResize = $("sidebar-resize");
+const sidebarWidthKey = "trip-agent.sidebarWidth";
+const sidebarWidthProperty = "--desktop-sidebar-width";
+let savedSidebarWidth = Number(localStorage.getItem(sidebarWidthKey));
+if (!Number.isFinite(savedSidebarWidth) || savedSidebarWidth < 0) savedSidebarWidth = 0;
+function restoreSidebarWidth() {
+    sidebar.style.setProperty(sidebarWidthProperty, savedSidebarWidth ? savedSidebarWidth + "px" : "");
+}
+restoreSidebarWidth();
+
+let sidebarDrag = null;
+sidebarResize.onpointerdown = event => {
+    if (event.button !== 0 || event.pointerType !== "mouse") return;
+    event.preventDefault();
+    closeSessionMenu();
+    sidebarDrag = {id: event.pointerId, x: event.clientX, width: sidebar.getBoundingClientRect().width};
+    sidebarResize.setPointerCapture(event.pointerId);
+    document.body.classList.toggle("sidebar-resizing", true);
+};
+sidebarResize.onpointermove = event => {
+    if (event.pointerId !== sidebarDrag?.id) return;
+    const width = sidebarDrag.width + (event.clientX - sidebarDrag.x);
+    sidebar.style.setProperty(sidebarWidthProperty, width + "px");
+};
+sidebarResize.onpointerup = event => {
+    if (event.pointerId !== sidebarDrag?.id || mobile.matches) return;
+    const width = Math.round(sidebar.getBoundingClientRect().width);
+    if (width && width !== Math.round(sidebarDrag.width)) {
+        savedSidebarWidth = width;
+        localStorage.setItem(sidebarWidthKey, String(width));
+    }
+};
+sidebarResize.onlostpointercapture = event => {
+    if (event.pointerId !== sidebarDrag?.id) return;
+    sidebarDrag = null;
+    restoreSidebarWidth();
+    document.body.classList.remove("sidebar-resizing");
+    resizeInput();
+};
+
 document.addEventListener("keydown", event => {
     if (event.key === "Escape" && document.body.classList.contains("nav-open") &&
         !$("session-dialog").open && !$("settings-dialog").open && !document.querySelector(":popover-open")) {
