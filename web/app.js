@@ -12,19 +12,133 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
 const $ = id => document.getElementById(id);
 const HISTORY_PAGE_SIZE = 20;
 const ACTIVE = new Set(["queued", "running", "cancelling"]);
-const statusText = {queued: "等待执行", running: "正在处理", cancelling: "正在停止",
-    completed: "正在读取最终历史", cancelled: "已停止", failed: "回答失败"};
-const historyStatus = {cancelled: "已停止", error: "回答失败", max_steps: "已达到最大执行步数"};
+const translations = {
+    settings: ["设置", "Settings"],
+    closeSettings: ["关闭设置", "Close settings"],
+    appearance: ["外观", "Appearance"],
+    theme: ["主题", "Theme"],
+    light: ["浅色", "Light"],
+    dark: ["深色", "Dark"],
+    system: ["跟随系统", "System"],
+    language: ["语言", "Language"],
+    page: ["Trip Agent · 旅行对话", "Trip Agent · Travel chat"],
+    newChat: ["新建聊天", "New chat"],
+    untitled: ["新聊天", "New chat"],
+    history: ["历史对话", "Chat history"],
+    more: ["加载更多", "Load more"],
+    connecting: ["正在连接", "Connecting"],
+    reload: ["重新加载", "Reload"],
+    welcome: ["这次，想去哪里？", "Where would you like to go?"],
+    plan: ["规划行程", "Plan a trip"],
+    discover: ["寻找目的地", "Find a destination"],
+    prepare: ["出行准备", "Prepare for a trip"],
+    planPrompt: ["帮我规划杭州三日游。", "Plan a three-day trip to Hangzhou."],
+    discoverPrompt: ["我想周末出发，有哪些目的地值得一去？", "Where should I go for a weekend trip?"],
+    preparePrompt: ["旅行前有哪些行李和交通事项需要准备？", "What should I pack and arrange for transport before my trip?"],
+    older: ["加载更早的消息", "Load earlier messages"],
+    hint: ["Enter 发送 · Shift + Enter 换行", "Enter to send · Shift + Enter for a new line"],
+    cancel: ["取消", "Cancel"],
+    sidebar: ["聊天侧边栏", "Chat sidebar"],
+    collapse: ["收起侧边栏", "Collapse sidebar"],
+    closeSidebar: ["关闭侧边栏", "Close sidebar"],
+    openSidebar: ["打开会话列表", "Open chat list"],
+    messages: ["聊天记录", "Messages"],
+    question: ["旅行问题", "Travel question"],
+    placeholder: ["输入你的旅行问题", "Ask a travel question"],
+    send: ["发送问题", "Send question"],
+    stop: ["停止生成", "Stop generating"],
+    chatName: ["聊天名称", "Chat name"],
+    queued: ["等待执行", "Queued"],
+    running: ["正在处理", "Processing"],
+    cancelling: ["正在停止", "Stopping"],
+    completed: ["正在读取最终历史", "Loading final messages"],
+    cancelled: ["已停止", "Stopped"],
+    failed: ["回答失败", "Response failed"],
+    max_steps: ["已达到最大执行步数", "Step limit reached"],
+    generating: ["正在生成回答", "Generating response"],
+    tool: ["正在调用工具", "Using a tool"],
+    reading: ["正在读取历史", "Loading history"],
+    compacting: ["会话压缩 · ", "Compacting chat · "],
+    network: ["网络连接失败，请检查连接后重新加载。", "Network connection failed. Check your connection and reload."],
+    unreadable: ["服务返回了无法读取的响应，请重新加载。", "The response could not be read. Please reload."],
+    requestFailed: ["服务请求失败", "Request failed"],
+    actions: ["{}的操作", "Actions for {}"],
+    rename: ["重命名", "Rename"],
+    delete: ["删除", "Delete"],
+    renameChat: ["重命名聊天", "Rename chat"],
+    deleteChat: ["删除聊天？", "Delete chat?"],
+    deleteNotice: ["将删除「{}」及其聊天记录。此操作不可撤销。", "“{}” and its chat history will be deleted. This cannot be undone."],
+    save: ["保存", "Save"],
+    emptyName: ["请输入会话名称。", "Enter a chat name."],
+    busyHint: ["请等待任务结束或先停止生成。", "Wait for the task to finish or stop generating first."],
+    loading: ["正在加载…", "Loading…"],
+    unclosed: ["历史中有未闭合的轮次 {}", "History contains an unfinished turn: {}"],
+    reconnect: ["重新连接", "Reconnect"],
+    copy: ["复制回答", "Copy answer"],
+    copied: ["已复制", "Copied"],
+    copyFailed: ["复制失败，请选择文本复制", "Copy failed. Select the text to copy it."],
+    thinking: ["思考过程", "Thinking"],
+    thinkingGap: ["思考过程（部分思考内容缺失）", "Thinking (some content is missing)"],
+    pageChanged: ["历史分页已变化，请重新加载。", "History has changed. Please reload."],
+    disconnected: ["实时连接已断开。", "Live connection lost."],
+    online: ["服务已连接", "Connected"],
+    notReady: ["服务未就绪", "Service not ready"],
+    offline: ["连接异常", "Connection error"],
+    travelChat: ["旅行会话", "Travel chat"],
+};
+const preferencesKey = "trip-agent.preferences";
+function readPreferences() {
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(preferencesKey)); } catch { /* Use defaults. */ }
+    return {language: saved?.language === "en" ? "en" : "zh-CN",
+        theme: ["dark", "system"].includes(saved?.theme) ? saved.theme : "light"};
+}
+const preferences = readPreferences();
+const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+const t = key => translations[key][preferences.language === "en" ? 1 : 0];
+function label(node, key, value) {
+    node.dataset.i18n = key;
+    if (value !== undefined) node.dataset.value = value;
+    node.textContent = t(key).replace("{}", () => node.dataset.value ?? "");
+}
+function applyTheme() {
+    document.documentElement.dataset.theme = preferences.theme === "system"
+        ? (systemTheme.matches ? "dark" : "light") : preferences.theme;
+}
+function applyLanguage() {
+    document.documentElement.lang = preferences.language;
+    for (const node of document.querySelectorAll("[data-i18n]")) label(node, node.dataset.i18n);
+    for (const node of document.querySelectorAll("[data-label]")) {
+        const text = t(node.dataset.label).replace("{}", () => node.dataset.value ?? "");
+        node.setAttribute("aria-label", text);
+        if (node.hasAttribute("title")) node.title = text;
+    }
+    $("question").placeholder = t("placeholder");
+    $("title").textContent = state.sessionId ? (state.title ?? t("travelChat")) : t("untitled");
+    controls();
+}
 const storageKey = "trip-agent.lastSession";
 const state = {
     sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false, sessionAction: null,
     sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null, reasoning: null,
     nextPosition: null, olderRequest: null,
     version: 0, loading: false, submitting: false, stopping: false,
-    phase: "", error: "", retry: "", title: "新聊天"
+    phase: "", error: "", retry: "", title: t("untitled")
 };
 const sessionUrl = id => "/sessions/" + encodeURIComponent(id);
 const taskUrl = id => "/tasks/" + encodeURIComponent(id);
+
+function displayError(error) {
+    return error?.uiKey ? t(error.uiKey) : error?.message ?? error;
+}
+
+function appendError(node, error) {
+    const detail = document.createElement("span");
+    if (error.uiKey) label(detail, error.uiKey);
+    else detail.textContent = error.message;
+    if (node.textContent) node.append(" ");
+    node.append(detail);
+}
 
 async function request(path, body, method = "GET") {
     let response;
@@ -33,17 +147,18 @@ async function request(path, body, method = "GET") {
             method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
         });
     } catch {
-        throw new Error("网络连接失败，请检查连接后重新加载。");
+        throw Object.assign(new Error(t("network")), {uiKey: "network"});
     }
     if (response.status === 204) return null;
     let data;
     try {
         data = await response.json();
     } catch {
-        throw new Error("服务返回了无法读取的响应，请重新加载。");
+        throw Object.assign(new Error(t("unreadable")), {uiKey: "unreadable"});
     }
     if (!response.ok) {
-        const error = new Error(typeof data?.detail === "string" ? data.detail : "服务请求失败");
+        const error = new Error(typeof data?.detail === "string" ? data.detail : t("requestFailed"));
+        if (typeof data?.detail !== "string") error.uiKey = "requestFailed";
         error.status = response.status;
         throw error;
     }
@@ -71,7 +186,9 @@ function renderSessions() {
         button.onclick = () => selectSession(item.session_id, item.name);
         const row = element("div", "session-row", "");
         const toggle = element("button", "", "···");
-        toggle.setAttribute("aria-label", item.name + "的操作");
+        toggle.dataset.label = "actions";
+        toggle.dataset.value = item.name;
+        toggle.setAttribute("aria-label", t("actions").replace("{}", () => item.name));
         toggle.setAttribute("aria-expanded", "false");
         const actions = element("div", "session-actions", "");
         actions.popover = "auto";
@@ -86,8 +203,10 @@ function renderSessions() {
                     ? rect.bottom + "px" : Math.max(8, rect.top - 96) + "px";
             }
         };
-        const rename = element("button", "", "重命名");
-        const remove = element("button", "delete", "删除");
+        const rename = element("button", "", "");
+        label(rename, "rename");
+        const remove = element("button", "delete", "");
+        label(remove, "delete");
         rename.onclick = () => { actions.hidePopover(); openSessionDialog(item, "rename"); };
         remove.onclick = () => { actions.hidePopover(); openSessionDialog(item, "delete"); };
         actions.append(rename, remove);
@@ -107,12 +226,12 @@ function openSessionDialog(item, action) {
     if (!canManageSession()) return;
     const dialog = $("session-dialog"), input = $("session-name");
     const rename = action === "rename";
-    $("dialog-title").textContent = rename ? "重命名聊天" : "删除聊天？";
+    label($("dialog-title"), rename ? "renameChat" : "deleteChat");
     $("dialog-description").hidden = rename;
-    $("dialog-description").textContent = rename ? "" : "将删除「" + item.name + "」及其聊天记录。此操作不可撤销。";
+    label($("dialog-description"), "deleteNotice", item.name);
     input.hidden = !rename;
     input.value = item.name;
-    $("dialog-confirm").textContent = rename ? "保存" : "删除";
+    label($("dialog-confirm"), rename ? "save" : "delete");
     $("dialog-confirm").className = rename ? "" : "delete";
     $("session-form").onsubmit = event => {
         event.preventDefault();
@@ -127,12 +246,13 @@ function openSessionDialog(item, action) {
 async function manageSession(item, action, name) {
     if (!canManageSession() || !state.sessions.includes(item)) return;
     const feedback = $("session-feedback");
+    delete feedback.dataset.i18n;
     feedback.textContent = "";
     const id = item.session_id;
     if (action === "rename") {
         if (name === item.name) return;
         if (!name) {
-            feedback.textContent = "请输入会话名称。";
+            label(feedback, "emptyName");
             return;
         }
     }
@@ -149,9 +269,12 @@ async function manageSession(item, action, name) {
             await deleteSession(id, feedback);
         }
     } catch (error) {
-        const message = error.status === 409
-            ? error.message + "。请等待任务结束或先停止生成。" : error.message;
-        feedback.textContent = [feedback.textContent, message].filter(Boolean).join(" ");
+        appendError(feedback, error);
+        if (error.status === 409) {
+            const hint = document.createElement("span");
+            label(hint, "busyHint");
+            feedback.append(" ", hint);
+        }
     } finally {
         state.sessionAction = null;
         controls();
@@ -164,7 +287,7 @@ async function deleteSession(id, feedback) {
         await request(sessionUrl(id), undefined, "DELETE");
     } catch (error) {
         if (error.status && error.status < 500 && error.status !== 404) throw error;
-        feedback.textContent = error.message;
+        appendError(feedback, error);
         if (error.status !== 404) {
             // 目录第一页可能没有该 ID，按 ID 只读复查，不增加打开次数。
             removed = false;
@@ -179,7 +302,7 @@ async function deleteSession(id, feedback) {
         state.sessions = state.sessions.filter(s => s.session_id !== id);
         state.more = false;
         state.offset = 0;
-        if (id === state.sessionId) resetView(null, "新聊天");
+        if (id === state.sessionId) resetView(null, t("untitled"));
         else renderSessions();
     }
     await loadSessions(true);
@@ -221,18 +344,21 @@ function controls() {
     $("more").disabled = managing || state.listBusy || state.submitting || state.loading;
     $("history-nav").hidden = state.nextPosition === null;
     $("older").disabled = !!state.olderRequest || state.loading || state.submitting;
-    $("older").textContent = state.olderRequest ? "正在加载…" : "加载更早的消息";
+    $("older").textContent = state.olderRequest ? t("loading") : t("older");
     const orphan = state.incomplete !== null && !(task?.kind === "turn" && task.turn === state.incomplete);
     const activity = $("activity");
-    const phase = task?.kind === "turn" ? state.phase : "";
+    const phaseText = state.phase ? t(state.phase) : "";
+    const phase = task?.kind === "turn" ? phaseText : "";
     activity.hidden = !phase;
     if (activity.textContent !== phase) activity.textContent = phase;
-    const notes = [state.error, phase ? "" : state.phase, orphan ? "历史中有未闭合的轮次 " + state.incomplete : ""];
+    const prefix = task?.kind === "compact" && phaseText ? t("compacting") : "";
+    const notes = [displayError(state.error), phase ? "" : prefix + phaseText,
+        orphan ? t("unclosed").replace("{}", state.incomplete) : ""];
     const text = notes.filter(Boolean).join("\n");
     if ($("feedback").textContent !== text) $("feedback").textContent = text;
     $("feedback").classList.toggle("error", Boolean(state.error));
     $("retry").hidden = !state.retry;
-    $("retry").textContent = state.retry === "connect" ? "重新连接" : "重新加载";
+    $("retry").textContent = state.retry === "connect" ? t("reconnect") : t("reload");
     $("retry").disabled = managing || state.loading || state.submitting;
     $("send").hidden = Boolean(task);
     $("send").disabled = !($("question").value.trim()) || Boolean(task) ||
@@ -261,19 +387,22 @@ function renderTurn(list, turn) {
     list.append(user);
     if (turn.assistant !== null) {
         const reply = document.createElement("div");
-        const copy = element("button", "copy quiet", "复制回答");
+        const copy = element("button", "copy quiet", "");
+        label(copy, "copy");
         copy.onclick = async () => {
             try {
                 await navigator.clipboard.writeText(turn.assistant);
-                copy.textContent = "已复制";
+                label(copy, "copied");
             } catch {
-                copy.textContent = "复制失败，请选择文本复制";
+                label(copy, "copyFailed");
             }
         };
         reply.append(renderMarkdown(turn.assistant), copy);
         list.append(reply);
     } else {
-        list.append(element("div", "outcome", historyStatus[turn.status]));
+        const outcome = element("div", "outcome", "");
+        label(outcome, turn.status === "error" ? "failed" : turn.status);
+        list.append(outcome);
     }
 }
 
@@ -284,7 +413,8 @@ function reasoningPanel(reasoning) {
     panel.ontoggle = () => {
         if (panel === $("streaming-reasoning")) reasoning.expanded = panel.open;
     };
-    const summary = element("summary", "", reasoning.incomplete ? "思考过程（部分思考内容缺失）" : "思考过程");
+    const summary = element("summary", "", "");
+    label(summary, reasoning.incomplete ? "thinkingGap" : "thinking");
     const body = document.createElement("div");
     body.className = "reasoning-text";
     body.append(document.createTextNode(reasoning.text));
@@ -317,7 +447,7 @@ function render(scroll = "near", task = state.task) {
         }
     }
     $("messages").replaceChildren(list);
-    $("title").textContent = state.title;
+    $("title").textContent = state.sessionId ? (state.title ?? t("travelChat")) : t("untitled");
     controls();
     if (scroll === "bottom" || (scroll === "near" && near)) pane.scrollTop = pane.scrollHeight;
 }
@@ -361,13 +491,14 @@ function resetView(id, title) {
 }
 
 function problem(error, retry = "load") {
-    state.error = error.message;
+    state.error = error;
     state.retry = retry;
     controls();
 }
 
 function invalidateOlderRequest() {
     state.olderRequest = null;
+    delete $("older-feedback").dataset.i18n;
     $("older-feedback").textContent = "";
 }
 
@@ -400,6 +531,7 @@ async function loadOlderHistory() {
     state.olderRequest = token;
     const current = () => v === state.version && state.olderRequest === token;
     const feedback = $("older-feedback");
+    delete feedback.dataset.i18n;
     feedback.textContent = "";
     controls();
     let anchor, previousTop;
@@ -407,7 +539,7 @@ async function loadOlderHistory() {
         const result = await request(historyUrl() + "&position=" + position);
         if (!current()) return;
         if (!result.turns.length || (result.next_position ?? 0) + result.turns.length !== position) {
-            feedback.textContent = "历史分页已变化，请重新加载。";
+            label(feedback, "pageChanged");
             return;
         }
         const fragment = document.createDocumentFragment();
@@ -419,7 +551,7 @@ async function loadOlderHistory() {
         state.history = result.turns.concat(state.history);
         state.nextPosition = result.next_position;
     } catch (error) {
-        if (current()) feedback.textContent = error.message;
+        if (current()) appendError(feedback, error);
     } finally {
         if (current()) {
             state.olderRequest = null;
@@ -429,11 +561,6 @@ async function loadOlderHistory() {
     }
 }
 
-function phaseFor(task) {
-    const prefix = task.kind === "compact" ? "会话压缩 · " : "";
-    return prefix + statusText[task.status];
-}
-
 async function finish(v, snapshot) {
     invalidateOlderRequest();
     closeStream();
@@ -441,8 +568,9 @@ async function finish(v, snapshot) {
     state.task = null;
     state.loading = true;
     state.stopping = false;
-    state.phase = snapshot ? (snapshot.error || statusText[snapshot.status]) : "正在读取历史";
-    state.error = state.retry = "";
+    state.phase = snapshot?.error ? "" : (snapshot?.status || "reading");
+    state.error = snapshot?.error || "";
+    state.retry = "";
     render("near", snapshot?.status === "completed" ? snapshot : null);
     try {
         await loadHistory(v, true);
@@ -471,9 +599,9 @@ async function confirmTask(v, id, subscribe) {
     if (v !== state.version || state.task?.task_id !== id) return;
     if (!ACTIVE.has(snapshot.status)) return finish(v, snapshot);
     state.task = snapshot;
-    state.phase = phaseFor(snapshot);
+    state.phase = snapshot.status;
     state.retry = subscribe ? "" : "connect";
-    state.error = subscribe ? "" : "实时连接已断开。";
+    state.error = subscribe ? "" : {uiKey: "disconnected"};
     render();
     if (subscribe) watch(v, id);
 }
@@ -485,8 +613,8 @@ function watch(v, id) {
     const source = new EventSource(taskUrl(id) + "/events?after=0");
     state.source = source;
     const current = () => v === state.version && state.source === source && state.task?.task_id === id;
-    const phases = {"step/start": "正在处理", "llm/start": "正在生成回答",
-        "llm/end": "正在处理", "tool/start": "正在调用工具", "tool/end": "正在处理", "step/end": "正在处理"};
+    const phases = {"step/start": "running", "llm/start": "generating",
+        "llm/end": "running", "tool/start": "tool", "tool/end": "running", "step/end": "running"};
     for (const type of ["task/queued", "task/running", "task/cancelling", ...Object.keys(phases), "stream/gap"]) {
         source.addEventListener(type, event => {
             if (!current()) return;
@@ -497,7 +625,7 @@ function watch(v, id) {
                     state.reasoning ??= {turn: state.task.turn, text: "", expanded: true};
                     state.reasoning.incomplete = true;
                     const panel = $("streaming-reasoning");
-                    if (panel) panel.firstChild.textContent = "思考过程（部分思考内容缺失）";
+                    if (panel) label(panel.firstChild, "thinkingGap");
                 }
             }
             if (state.task.status === "cancelling") return;
@@ -519,7 +647,7 @@ function watch(v, id) {
             }
             if (type === "task/cancelling") state.task.status = "cancelling";
             if (type === "task/running") state.task.status = "running";
-            state.phase = phases[type] || phaseFor(state.task);
+            state.phase = phases[type] || state.task.status;
             controls();
         });
     }
@@ -586,7 +714,7 @@ async function selectSession(id, title) {
     } catch (error) {
         if (v !== state.version) return;
         if (error.status === 404) {
-            resetView(null, "新聊天");
+            resetView(null, t("untitled"));
             return;
         }
         problem(error);
@@ -600,6 +728,7 @@ async function selectSession(id, title) {
 
 async function refresh() {
     if (state.sessionAction || state.submitting || state.loading) return;
+    delete $("session-feedback").dataset.i18n;
     $("session-feedback").textContent = "";
     const v = ++state.version;
     invalidateOlderRequest();
@@ -612,7 +741,7 @@ async function refresh() {
     try {
         const health = await request("/health");
         if (v !== state.version) return;
-        $("service").textContent = health.status === "running" ? "服务已连接" : "服务未就绪";
+        label($("service"), health.status === "running" ? "online" : "notReady");
         $("service").classList.toggle("online", health.status === "running");
         await loadSessions(true);
         if (v !== state.version) return;
@@ -622,14 +751,14 @@ async function refresh() {
             const saved = localStorage.getItem(storageKey);
             if (saved) {
                 const item = state.sessions.find(s => s.session_id === saved);
-                await selectSession(saved, item?.name || "旅行会话");
+                await selectSession(saved, item?.name);
             }
         }
     } catch (error) {
         if (v !== state.version) return;
-        $("service").textContent = "连接异常";
+        label($("service"), "offline");
         $("service").classList.remove("online");
-        if (error.status === 404 && state.sessionId) resetView(null, "新聊天");
+        if (error.status === 404 && state.sessionId) resetView(null, t("untitled"));
         else problem(error);
     } finally {
         if (v === state.version) {
@@ -644,6 +773,7 @@ async function submit(event) {
     if ($("send").disabled) return;
     const v = state.version;
     const question = $("question").value;
+    const language = preferences.language;
     state.submitting = true;
     state.error = state.phase = state.retry = "";
     controls();
@@ -657,10 +787,10 @@ async function submit(event) {
             localStorage.setItem(storageKey, id);
             await loadSessions(true);
         }
-        const accepted = await request(sessionUrl(state.sessionId) + "/tasks", {question}, "POST");
+        const accepted = await request(sessionUrl(state.sessionId) + "/tasks", {question, language}, "POST");
         if (v !== state.version) return;
         state.task = {...accepted, session_id: state.sessionId, question, turn: null, kind: "turn"};
-        state.phase = phaseFor(state.task);
+        state.phase = state.task.status;
         $("question").value = "";
         resizeInput();
         render("bottom");
@@ -672,7 +802,7 @@ async function submit(event) {
         try {
             if (state.sessionId) await recover(v, "near", true);
             else await loadSessions(true);
-            if (v === state.version) state.error = error.message;
+            if (v === state.version) state.error = error;
         } catch (readError) {
             if (v === state.version) problem(readError);
         }
@@ -695,7 +825,7 @@ async function stop() {
         if (v !== state.version || state.task?.task_id !== task.task_id) return;
         if (!ACTIVE.has(result.status)) return await confirmTask(v, task.task_id, false);
         state.task.status = result.status;
-        state.phase = phaseFor(state.task);
+        state.phase = state.task.status;
     } catch (error) {
         if (v !== state.version || state.task?.task_id !== task.task_id) return;
         if (error.status === 404) return await finish(v, null);
@@ -716,11 +846,11 @@ $("question").onkeydown = event => {
         if (!event.repeat) $("composer").requestSubmit();
     }
 };
-$("new-chat").onclick = () => { resetView(null, "新聊天"); $("question").focus(); };
+$("new-chat").onclick = () => { resetView(null, t("untitled")); $("question").focus(); };
 $("ideas").onclick = event => {
     const idea = event.target.closest("[data-prompt]");
     if (idea && !state.submitting) {
-        $("question").value = idea.dataset.prompt;
+        $("question").value = t(idea.dataset.prompt);
         resizeInput();
         controls();
         $("question").focus();
@@ -752,7 +882,7 @@ $("menu").onclick = () => toggleSidebar(true);
 $("close-sidebar").onclick = () => toggleSidebar(false);
 $("dialog-cancel").onclick = () => $("session-dialog").close();
 $("shade").onclick = () => navigation(false);
-document.addEventListener("keydown", event => { if (event.key === "Escape" && !$("session-dialog").open && !document.querySelector(":popover-open")) navigation(false); });
+document.addEventListener("keydown", event => { if (event.key === "Escape" && !$("session-dialog").open && !$("settings-dialog").open && !document.querySelector(":popover-open")) navigation(false); });
 window.addEventListener("pagehide", closeStream);
 window.addEventListener("pageshow", event => {
     if (!event.persisted) return;
@@ -763,4 +893,18 @@ window.addEventListener("pageshow", event => {
     refresh();
 });
 
+$("settings").onclick = () => $("settings-dialog").showModal();
+$("settings-close").onclick = () => $("settings-dialog").close();
+for (const key of ["language", "theme"]) {
+    $(key).value = preferences[key];
+    $(key).onchange = () => {
+        preferences[key] = $(key).value;
+        if (key === "language") applyLanguage();
+        else applyTheme();
+        localStorage.setItem(preferencesKey, JSON.stringify(preferences));
+    };
+}
+systemTheme.addEventListener("change", () => { if (preferences.theme === "system") applyTheme(); });
+applyTheme();
+applyLanguage();
 refresh();

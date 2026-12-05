@@ -95,6 +95,30 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((response.status_code, response.json()["status"]), (202, "queued"))
         return response.json()["task_id"]
 
+    async def test_turn_language_validation_default_and_session_history(self):
+        sid = await self.create()
+        url = f"/sessions/{sid}/tasks"
+        log = get_data_paths().event_log(sid)
+        original = log.read_bytes()
+        self.assertEqual((await self.http.post(url, json={"question": "杭州", "language": "fr"})).status_code, 422)
+        for extra, directive, last_line in [
+            ({}, "【当前任务语言要求】", "JSON 字段名、工具名称、工具参数结构及协议标识符。"),
+            ({"language": "en"}, "[Current Task Language Requirements]", "tool argument structures, or protocol identifiers."),
+        ]:
+            result = await self.http.post(url, json={"question": "杭州", **extra})
+            self.assertEqual(result.status_code, 202)
+            task = await asyncio.wait_for(self.rt.wait(result.json()["task_id"]), 5)
+            self.assertEqual(task["answer"], "回答")
+            self.assertNotIn("language", task)
+            messages = self.model.ask_stream.await_args.args[0]
+            self.assertEqual([m["role"] for m in messages].count("system"), 1)
+            self.assertEqual(messages[0]["content"].count(directive), 1)
+            self.assertTrue(messages[0]["content"].endswith(last_line))
+            self.assertNotIn("你是一名中文旅游导游", messages[0]["content"])
+            self.assertEqual(messages[-1]["content"], "杭州")
+            self.assertTrue(log.read_bytes().startswith(original))
+            self.assertNotIn(directive, log.read_text())
+
     async def test_message_history_is_read_only_and_available_during_a_turn(self):
         sid = await self.create()
         url = f"/sessions/{sid}/messages"
@@ -291,7 +315,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.rt, "submit", wraps=self.rt.submit) as submit:
             result = await self.http.post(f"/sessions/{sid}/tasks", json={"question": question})
             self.assertEqual(result.status_code, 202)
-            submit.assert_called_once_with(sid, question)
+            submit.assert_called_once_with(sid, question, language="zh-CN")
 
         secret = "fictional-secret-detail"
         for method, url, kwargs in [

@@ -36,6 +36,7 @@ class TaskRecord:
     result: Any = None
     error: str | None = None
     turn: int | None = None
+    language: str = "zh-CN"
     #增加turn时为了防止在turn/end提交后，如果页面在sqlite提交uasge时，
     #task仍处于runing，此时会同时返回完整的question-and-answer以及qustion，
     #前端无法分辨此时的question是否为用户提出的重复问题

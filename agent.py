@@ -66,10 +66,47 @@ class GuideAgent:
         register_memory_tools(executor)
         session.tools_provider = executor.get_all_tools
 
-    def _request_messages(self, memory_prompt, tools, response_format, correction):
+    def _request_messages(self, memory_prompt, tools, response_format, correction, language):
         """在同一 worker 构造独立请求并检查完整预算。"""
         messages = self.session.context.build()
-        messages[0]["content"] += "\n\n" + memory_prompt
+        system = messages[0]["content"].replace("你是一名中文旅游导游", "你是一名旅游导游", 1)
+        if language == "en":
+            preference = (
+                "[Current Task Language Requirements]\n"
+                "The designated language for this task is English.\n"
+                "1. Use English for reasoning, problem analysis, "
+                "planning, tool-use decisions, interpretation of tool "
+                "results, and the natural-language final answer.\n"
+                "2. Avoid unnecessary language mixing.\n"
+                "3. Historical messages, previous reasoning, memory "
+                "content, and tool results in other languages must not "
+                "change the designated language of this task.\n"
+                "4. Preserve necessary proper nouns, brand names, "
+                "technical terms, code, tool names, identifiers, "
+                "and required original quotations.\n"
+                "5. Follow the user's explicit language or translation "
+                "requirements for the final answer.\n"
+                "6. Do not translate or modify JSON field names, "
+                "tool names, tool argument structures, or protocol identifiers."
+            )
+        else:
+            preference = (
+                "【当前任务语言要求】\n"
+                "本轮任务的指定语言为简体中文。\n"
+                "1. 推理分析、问题理解、方案比较、工具调用规划、"
+                "工具结果分析及最终回答中的自然语言内容均应使用简体中文。\n"
+                "2. 不要先使用英文进行分析再将最终回答翻译为中文，"
+                "避免出现不必要的英文句子和中英文混杂表达。\n"
+                "3. 即使历史对话、历史推理、记忆内容或工具返回结果"
+                "使用其他语言，也不要因此改变当前任务的指定语言。\n"
+                "4. 专有名词、品牌名称、代码、技术术语、工具名称、"
+                "标识符及必须保留的原文不受上述语言限制。\n"
+                "5. 如果用户明确要求使用其他语言回答或执行翻译任务，"
+                "最终回答应遵循用户的具体要求。\n"
+                "6. 语言要求仅作用于自然语言内容，不得翻译或修改"
+                "JSON 字段名、工具名称、工具参数结构及协议标识符。"
+            )
+        messages[0]["content"] = f"{system}\n\n{memory_prompt}\n\n{preference}"
         if correction:
             messages.append({"role": "user", "content": correction})
         cost = self.session.tokens.measure_request(messages, tools, response_format=response_format)
@@ -77,7 +114,7 @@ class GuideAgent:
             raise RuntimeError("当前上下文仍超出模型输入预算，无法安全缩减，请调整容量或保留策略")
         return messages
 
-    async def ask(self, question: str, *, emit=None) -> str:
+    async def ask(self, question: str, *, language: str = "zh-CN", emit=None) -> str:
         """独占一个 Session 完成 Turn；已提交的回答优先于后续取消。"""
         session = self.session
         session.require_usable()
@@ -101,7 +138,7 @@ class GuideAgent:
                 await blocking(commit, {"type": "step/start", **location})
                 publish("step/start")
                 await session.compact_if_needed()
-                messages = await blocking(self._request_messages, memory_prompt, tools, response_format, correction)
+                messages = await blocking(self._request_messages, memory_prompt, tools, response_format, correction, language)
                 correction = None
                 publish("llm/start")
                 response = await self.client.ask_stream(

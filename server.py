@@ -5,7 +5,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -64,6 +64,7 @@ class CreateSessionRequest(BaseModel):
 
 class SubmitTaskRequest(BaseModel):
     question: NonBlank
+    language: Literal["zh-CN", "en"] = "zh-CN"
 
 
 class ArchiveSessionRequest(BaseModel):
@@ -167,7 +168,7 @@ async def delete_session(request: Request, session_id: NonBlank):
 
 @app.post("/sessions/{session_id}/tasks", status_code=202)
 async def submit_task(request: Request, session_id: NonBlank, body: SubmitTaskRequest):
-    return {"task_id": request.app.state.runtime.submit(session_id, body.question), "status": "queued"}
+    return {"task_id": request.app.state.runtime.submit(session_id, body.question, language=body.language), "status": "queued"}
 
 
 @app.post("/sessions/{session_id}/compact", status_code=202)

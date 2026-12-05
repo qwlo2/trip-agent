@@ -3,41 +3,42 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <title>Trip Agent · 旅行对话</title>
+  <meta name="color-scheme" content="light dark">
+  <title data-i18n="page">Trip Agent · 旅行对话</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/vendor/markdown-it.min.js" defer></script>
   <script src="/static/answer_stream.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <aside id="sidebar" aria-label="聊天侧边栏">
-    <div class="brand">Trip Agent<button id="close-sidebar" class="nav-button" aria-controls="sidebar" aria-label="收起侧边栏" title="收起侧边栏">‹</button></div>
-    <button id="new-chat"><span aria-hidden="true">＋</span> 新建聊天</button>
-    <h2>历史对话</h2>
-    <nav id="sessions" aria-label="历史对话"></nav>
+  <aside id="sidebar" aria-label="聊天侧边栏" data-label="sidebar">
+    <div class="brand">Trip Agent<button id="close-sidebar" class="nav-button" aria-controls="sidebar" aria-label="收起侧边栏" data-label="collapse" title="收起侧边栏">‹</button></div>
+    <button id="new-chat"><span aria-hidden="true">＋</span> <span data-i18n="newChat">新建聊天</span></button>
+    <h2 data-i18n="history">历史对话</h2>
+    <nav id="sessions" aria-label="历史对话" data-label="history"></nav>
     <div id="session-feedback" role="status"></div>
-    <button id="more" class="quiet" hidden>加载更多</button>
-    <footer><span id="service" role="status">正在连接</span><button id="reload" class="quiet">重新加载</button></footer>
+    <button id="more" class="quiet" hidden data-i18n="more">加载更多</button>
+    <div class="sidebar-bottom"><button id="settings" data-i18n="settings">设置</button>
+    <footer><span id="service" role="status" data-i18n="connecting">正在连接</span><button id="reload" class="quiet" data-i18n="reload">重新加载</button></footer></div>
   </aside>
-  <button id="shade" aria-label="关闭侧边栏" tabindex="-1"></button>
+  <button id="shade" aria-label="关闭侧边栏" data-label="closeSidebar" tabindex="-1"></button>
   <main>
     <header>
-      <button id="menu" class="nav-button" aria-controls="sidebar" aria-expanded="false" aria-label="打开会话列表">☰</button>
+      <button id="menu" class="nav-button" aria-controls="sidebar" aria-expanded="false" aria-label="打开会话列表" data-label="openSidebar">☰</button>
       <strong>Trip Agent</strong>
       <span id="title">新聊天</span>
     </header>
-    <section id="scroll" aria-label="聊天记录">
+    <section id="scroll" aria-label="聊天记录" data-label="messages">
       <div id="welcome">
-        <h1>这次，想去哪里？</h1>
+        <h1 data-i18n="welcome">这次，想去哪里？</h1>
         <div id="ideas">
-          <button data-prompt="帮我规划杭州三日游。">规划行程 <span>↗</span></button>
-          <button data-prompt="我想周末出发，有哪些目的地值得一去？">寻找目的地 <span>↗</span></button>
-          <button data-prompt="旅行前有哪些行李和交通事项需要准备？">出行准备 <span>↗</span></button>
+          <button data-prompt="planPrompt"><span data-i18n="plan">规划行程</span> <span>↗</span></button>
+          <button data-prompt="discoverPrompt"><span data-i18n="discover">寻找目的地</span> <span>↗</span></button>
+          <button data-prompt="preparePrompt"><span data-i18n="prepare">出行准备</span> <span>↗</span></button>
         </div>
       </div>
       <div id="history-nav" class="column" hidden>
-        <button id="older" class="quiet">加载更早的消息</button>
+        <button id="older" class="quiet" data-i18n="older">加载更早的消息</button>
         <span id="older-feedback" role="status"></span>
       </div>
       <div id="messages" class="column"></div>
@@ -45,13 +46,13 @@
     </section>
     <div class="composer-area column">
       <div id="feedback" role="status" aria-live="polite"></div>
-      <button class="quiet" id="retry" hidden>重新加载</button>
+      <button class="quiet" id="retry" hidden data-i18n="reload">重新加载</button>
       <form id="composer">
-        <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题"></textarea>
+        <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题" data-label="question"></textarea>
         <div class="actions">
-          <span>Enter 发送 · Shift + Enter 换行</span>
-          <button id="send" type="submit" aria-label="发送问题" title="发送问题" disabled>↑</button>
-          <button id="stop" type="button" aria-label="停止生成" title="停止生成" hidden>■</button>
+          <span data-i18n="hint">Enter 发送 · Shift + Enter 换行</span>
+          <button id="send" type="submit" aria-label="发送问题" data-label="send" title="发送问题" disabled>↑</button>
+          <button id="stop" type="button" aria-label="停止生成" data-label="stop" title="停止生成" hidden>■</button>
         </div>
       </form>
     </div>
@@ -60,12 +61,21 @@
     <form id="session-form" method="dialog">
       <h2 id="dialog-title"></h2>
       <p id="dialog-description"></p>
-      <input id="session-name" aria-label="聊天名称" autocomplete="off">
+      <input id="session-name" aria-label="聊天名称" data-label="chatName" autocomplete="off">
       <div class="dialog-actions">
-        <button id="dialog-cancel" type="button">取消</button>
+        <button id="dialog-cancel" type="button" data-i18n="cancel">取消</button>
         <button id="dialog-confirm" type="submit"></button>
       </div>
     </form>
+  </dialog>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <header><h2 id="settings-title" data-i18n="settings">设置</h2>
+      <button id="settings-close" class="nav-button" aria-label="关闭设置" data-label="closeSettings">×</button></header>
+    <h3 data-i18n="appearance">外观</h3>
+    <label><span data-i18n="theme">主题</span>
+      <select id="theme"><option value="light" data-i18n="light">浅色</option><option value="dark" data-i18n="dark">深色</option><option value="system" data-i18n="system">跟随系统</option></select></label>
+    <label><span data-i18n="language">语言</span>
+      <select id="language"><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option></select></label>
   </dialog>
 </body>
 </html>

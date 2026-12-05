@@ -70,6 +70,7 @@ VS Code 的默认 Python 解释器已配置为 `.venv/bin/python`。若仍提示
 ### 本地 Web 聊天与 HTTP 服务
 
 安装依赖后，在项目根目录启动服务，打开 `http://127.0.0.1:8000/` 即可聊天。
+侧边栏底部的设置可即时切换简体中文、English，以及浅色、深色或跟随系统的主题。偏好保存在当前浏览器。发送问题时选定的语言将用于本轮所有模型请求，用户仍可在问题中指定回答语言。
 页面与 REST、SSE 同源，由 FastAPI 直接提供，无需 npm 或独立前端服务。
 Swagger UI 位于 `http://127.0.0.1:8000/docs`。
 
@@ -94,7 +95,7 @@ Swagger UI 位于 `http://127.0.0.1:8000/docs`。
 | PATCH | `/sessions/{id}` | 传入布尔值 `archived`，返回 `changed`；未变化或不存在均为 false |
 | PATCH | `/sessions/{id}/name` | 更新会话名称，接受 `{"name":"杭州三日游"}`，返回 `session_id` 和保存的 `name` |
 | DELETE | `/sessions/{id}` | 删除成功返回 204 |
-| POST | `/sessions/{id}/tasks` | 传入 `question`，返回 202 和任务 ID |
+| POST | `/sessions/{id}/tasks` | 传入 `question` 和可选的 `language`（`zh-CN` 或 `en`，默认 `zh-CN`），返回 202 和任务 ID |
 | POST | `/sessions/{id}/compact` | 提交独立压缩，返回 202 |
 | GET | `/tasks` | 查询仍保留的任务快照 |
 | GET | `/tasks/{id}` | 查询状态、回答、压缩结果或错误 |

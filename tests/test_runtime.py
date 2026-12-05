@@ -20,6 +20,7 @@ from runtime.manager import RuntimeManager, RuntimeState, SessionBusy, TaskCapac
 from session import Session, SessionIntegrityError
 from session_repository import SessionRepository
 from test_compact import completion, response, tool_call
+from tokens import Tokens
 from tool_executor import ToolExecutionMode, ToolExecutor
 
 
@@ -161,6 +162,44 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e.data for e in selected if e.type == "llm/reasoning_delta"],
                          [{"turn": 1, "step": step, "delta": "分析"} for step in (1, 2)])
         self.assertFalse(any(e["type"] == "llm/reasoning_delta" for e in self.events(self.a)))
+
+    async def test_queued_turn_language_survives_tools_and_format_correction(self):
+        rt = await self.setup_runtime(max_concurrent_tasks=1)
+        entered, release = asyncio.Event(), self.gate()
+        replies = iter([completion("甲"), response(None, calls=[tool_call("id", "lookup")], finish="tool_calls"),
+                        response("invalid", finish="stop"), completion("乙")])
+
+        async def model(messages, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+            return next(replies)
+        self.client.ask_stream.side_effect = model
+        first = rt.submit(self.a, "甲")
+        await asyncio.wait_for(entered.wait(), 5)
+        second = rt.submit(self.b, "乙", language="en")
+        self.assertEqual(rt.get_task(second)["status"], "queued")
+        with patch.object(Tokens, "measure_request", autospec=True, side_effect=Tokens.measure_request) as budget, \
+                patch.object(ToolExecutor, "call_tool_async", return_value="ok"):
+            release.set()
+            self.assertEqual((await self.wait_task(first))["answer"], "甲")
+            self.assertEqual((await self.wait_task(second))["answer"], "乙")
+        systems = [call.args[0][0]["content"] for call in self.client.ask_stream.await_args_list]
+        measured = [call.args[1][0]["content"] for call in budget.call_args_list]
+        english = "[Current Task Language Requirements]"
+        self.assertEqual([s for s in measured if english in s], systems[1:])
+        self.assertEqual(systems[1:], [systems[1]] * 3)
+        self.assertIn("避免出现不必要的英文句子和中英文混杂表达。", systems[0])
+        self.assertEqual([s.count(english) for s in systems], [0, 1, 1, 1])
+
+        await rt.shutdown()
+        restored = await self.setup_runtime()
+        self.client.ask_stream.side_effect = None
+        self.assertEqual((await self.wait_task(restored.submit(self.b, "继续")))["answer"], "完成")
+        messages = self.client.ask_stream.await_args.args[0]
+        self.assertEqual(messages[0]["content"].count("【当前任务语言要求】"), 1)
+        self.assertNotIn(english, messages[0]["content"])
+        self.assertEqual([m["content"] for m in messages if m["role"] == "user"], ["乙", "继续"])
 
     async def test_tool_failure_public_snapshots_and_internal_logs(self):
         rt = await self.setup_runtime()

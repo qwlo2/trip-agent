@@ -122,17 +122,17 @@ class RuntimeManager:
         if session_id in self._sessions:
             self._sessions[session_id].session.require_usable()
 
-    def submit(self, session_id: str, question: str) -> str:
+    def submit(self, session_id: str, question: str, *, language: str = "zh-CN") -> str:
         """提交一轮导游问答，返回可用于查询或等待结果的任务 ID。"""
         if not isinstance(question, str) or not question.strip():
             raise ValueError("问题不能为空")
-        return self._submit(session_id, TaskKind.TURN, question)
+        return self._submit(session_id, TaskKind.TURN, question, language)
 
     def submit_compact(self, session_id: str) -> str:
         """提交独立的会话压缩任务，返回任务 ID。"""
         return self._submit(session_id, TaskKind.COMPACT, None)
 
-    def _submit(self, session_id, kind, question) -> str:
+    def _submit(self, session_id, kind, question, language="zh-CN") -> str:
         """校验会话和容量，登记任务及会话所有权，再调度执行。Task 创建失败时撤销登记。"""
         self._accepting()
         self._check_idle(session_id)
@@ -140,7 +140,7 @@ class RuntimeManager:
         if len(self._tasks) - len(self._completed) >= self._max_pending:
             raise TaskCapacityExceeded("任务接收容量已满")
         key = uuid4().hex
-        record = TaskRecord(key, session_id, kind, question, self._loop.create_future(), TaskEventBuffer(key))
+        record = TaskRecord(key, session_id, kind, question, self._loop.create_future(), TaskEventBuffer(key), language=language)
         self._owners[session_id] = key
         self._tasks[key] = record
         record.events.publish("task/queued", {"status": record.status.value})
@@ -176,7 +176,7 @@ class RuntimeManager:
             agent = await self._get_or_open(record.session_id)
             if record.kind == TaskKind.TURN:
                 record.turn = agent.session.turn + 1
-                record.answer = await agent.ask(record.question, emit=record.events.publish)
+                record.answer = await agent.ask(record.question, language=record.language, emit=record.events.publish)
             else:
                 record.result = await agent.session.compact_now(standalone=True)
 

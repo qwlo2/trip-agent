@@ -17,6 +17,10 @@ class Element {
     dataset = {};
     value = "";
     style = {};
+    set textContent(value) { this.children = []; this.ownText = value; }
+    get textContent() {
+        return (this.ownText ?? "") + this.children.map(n => typeof n === "string" ? n : n.textContent ?? n.data ?? "").join("");
+    }
     classes = new Set();
     classList = {toggle: (key, on) => on ? this.classes.add(key) : this.classes.delete(key),
         contains: key => this.classes.has(key), remove: key => this.classes.delete(key)};
@@ -40,7 +44,8 @@ class Element {
     remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); }
     get lastElementChild() { return this.children.at(-1); }
     get firstChild() { return this.children[0]; }
-    setAttribute() {}
+    setAttribute(key, value) { this[key] = value; }
+    hasAttribute(key) { return key in this; }
 }
 
 function response(data, status = 200) {
@@ -50,7 +55,7 @@ function response(data, status = 200) {
 const oldTurn = {turn: 1, user: "旧问题", assistant: "旧回答"};
 const finalTurn = {turn: 5, user: "去哪里", assistant: "历史回答"};
 
-async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
+async function page({turn = null, kind = "turn", history = [oldTurn], storage = new Map([["trip-agent.lastSession", "a"]])} = {}) {
     const elements = new Map([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], new Element()]));
     const messages = () => elements.get("messages").children;
     const reply = () => messages().find(node => node.id === "streaming-answer");
@@ -68,16 +73,29 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
         emit(type, data = {}) { this.handlers[type]({data: JSON.stringify(data)}); }
         close() { this.closed = true; }
     }
+    const systemTheme = {matches: false, addEventListener(_, fn) { this.changed = fn; }};
+    for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) {
+        const node = elements.get(id);
+        for (const [, key, value] of tag.matchAll(/data-(i18n|label)="([^"]+)"/g)) node.dataset[key] = value;
+        if (tag.includes(" title=")) node.title = "";
+    }
+    function* descendants(node) {
+        yield node;
+        for (const child of node.children ?? []) yield* descendants(child);
+    }
     const ctx = vm.createContext({
-        EventSource, matchMedia: () => ({matches: false}),
+        EventSource, matchMedia: query => query.includes("color-scheme") ? systemTheme : {matches: false},
         document: {
+            documentElement: new Element(),
+            querySelectorAll: selector => [...elements.values()].flatMap(node => [...descendants(node)])
+                .filter(node => node.dataset?.[selector.slice(6, -1)]),
             body: new Element(), addEventListener() {},
             getElementById: id => elements.get(id) ?? messages().find(node => node.id === id),
             createElement: () => new Element(), createDocumentFragment: () => new Element(),
             createTextNode: data => ({data, appendData(text) { this.data += text; }}),
         },
         addEventListener() {},
-        localStorage: {getItem: () => "a", setItem() {}, removeItem() {}},
+        localStorage: {getItem: key => storage.get(key) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k)},
         fetch: async (url, options) => {
             if (routes.has(url)) return routes.get(url)(options);
             if (url === "/health") return response({status: "running"});
@@ -104,7 +122,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn]} = {}) {
     const delta = (text, n = 1) => emit("llm/content_delta", {turn: 5, step: n, delta: text});
     const think = (delta, step = 1) => emit("llm/reasoning_delta", {turn: 5, step, delta});
     const panel = () => messages().find(node => node.id === "streaming-reasoning");
-    return {ctx, elements, model, routes, streams, messages, reply, emit, step, delta, think, panel,
+    return {ctx, elements, model, routes, streams, systemTheme, storage, messages, reply, emit, step, delta, think, panel,
         text: () => reply()?.firstChild.data, state: vm.runInContext("state", ctx)};
 }
 
@@ -302,7 +320,7 @@ for (const status of ["failed", "cancelled", "evicted"]) {
         assert.equal(p.state.preview, null);
         assert.equal(p.messages().length, 2);
         if (status === "failed") {
-            assert.equal(p.state.phase, "安全提示");
+            assert.equal(p.elements.get("feedback").textContent, "安全提示");
             assert.equal(p.messages().at(-1).textContent, "回答失败");
         }
         if (status === "evicted") assert.equal(p.messages().at(-1).firstChild.innerHTML, "<p>历史回答</p>\n");
@@ -695,4 +713,68 @@ test("删除确认后目录重载失败也不能恢复旧项", async () => {
     assert.equal(p.state.sessions.length, 0);
     assert.equal(p.state.more, false);
     assert.ok(p.elements.get("session-feedback").textContent);
+});
+
+test("外观和语言即时更新，保留草稿、流式节点和用户内容", async () => {
+    const p = await page();
+    const root = p.ctx.document.documentElement;
+    const choose = (id, value) => {
+        const select = p.elements.get(id);
+        select.value = value;
+        select.onchange();
+    };
+    assert.equal(root.lang, "zh-CN");
+    assert.equal(root.dataset.theme, "light");
+    p.step(1); p.think("推理"); p.delta('{"answer":"正文');
+    const panel = p.panel(), reply = p.reply(), source = p.state.source;
+    panel.open = false; panel.ontoggle();
+    p.elements.get("question").value = "草稿";
+    p.elements.get("settings").onclick();
+    choose("language", "en");
+    choose("theme", "dark");
+    assert.equal(root.dataset.theme, "dark");
+    choose("theme", "system");
+    assert.equal(root.dataset.theme, "light");
+    p.systemTheme.matches = true; p.systemTheme.changed();
+    assert.equal(root.dataset.theme, "dark");
+    assert.equal(root.lang, "en");
+    assert.equal(p.elements.get("settings").textContent, "Settings");
+    assert.equal(p.elements.get("question").placeholder, "Ask a travel question");
+    assert.equal(p.elements.get("stop")["aria-label"], "Stop generating");
+    assert.equal(p.elements.get("activity").textContent, "Generating response");
+    assert.equal(p.elements.get("service").textContent, "Connected");
+    assert.equal(p.elements.get("title").textContent, "旅行");
+    assert.equal(p.elements.get("question").value, "草稿");
+    assert.equal(p.panel(), panel);
+    assert.equal(panel.open, false);
+    assert.equal(panel.firstChild.textContent, "Thinking");
+    assert.equal(p.state.source, source);
+    p.think("继续"); p.delta("继续");
+    assert.equal(p.reply(), reply);
+    assert.equal(p.state.reasoning.text, "推理继续");
+    assert.equal(p.text(), "正文继续");
+    assert.equal(p.messages()[0].textContent, oldTurn.user);
+    const restored = await page({storage: p.storage});
+    assert.equal(restored.ctx.document.documentElement.lang, "en");
+    assert.equal(restored.elements.get("theme").value, "system");
+});
+
+test("新聊天创建期间改变设置，任务沿用点击发送时的语言", async () => {
+    const p = await page({storage: new Map([["trip-agent.preferences", "{invalid"]])});
+    assert.equal(p.ctx.document.documentElement.lang, "zh-CN");
+    const lang = p.elements.get("language");
+    lang.value = "en"; lang.onchange();
+    let create, submitted;
+    p.routes.set("/sessions", () => new Promise(resolve => { create = resolve; }));
+    p.routes.set("/sessions/a/tasks", options => {
+        submitted = JSON.parse(options.body);
+        return response({task_id: "task", status: "queued"});
+    });
+    const input = p.elements.get("question");
+    input.value = "原文"; input.oninput();
+    const pending = p.ctx.submit({preventDefault() {}});
+    lang.value = "zh-CN"; lang.onchange();
+    create(response({session_id: "a"}));
+    await pending;
+    assert.deepEqual(submitted, {question: "原文", language: "en"});
 });
