@@ -24,6 +24,11 @@ def spaces(sid):
                 embedding_space_id FROM documents WHERE session_id=?""", (sid,))}
 
 
+def check_space(existing, embedding):
+    if existing and existing != {(embedding.model, embedding.dimension, embedding.space_id)}:
+        raise DocumentError(422, "索引不兼容，请删除旧文档并重新上传")
+
+
 def rank(sid, query, limit):
     with closing(get_connection()) as conn:
         rows = conn.execute("""SELECT chunk_id,embedding FROM document_chunks JOIN documents USING(document_id)
@@ -42,7 +47,6 @@ async def retrieve(session_id, query, limit, embedding):
         return []
     if embedding is None:
         raise DocumentError(503, "Embedding 未配置")
-    if existing != {(embedding.model, embedding.dimension, embedding.space_id)}:
-        raise DocumentError(422, "索引不兼容，请删除旧文档并重新上传")
+    check_space(existing, embedding)
     vector, = await embedding.embed_texts([query])
     return await blocking(rank, session_id, vector, limit)

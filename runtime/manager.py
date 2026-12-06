@@ -15,7 +15,8 @@ from memory.settings_loader import load_config
 from memory.memory_maneger import MemoryManager
 from history_index import HISTORY_PAGE_SIZE
 from rag.embedding import EmbeddingClient
-from rag.indexer import index_document
+from rag.indexer import existing_document, index_document
+from rag.upload import UploadedFile, UploadResult
 from rag import store
 from rag.tools import register_rag_tools
 from runtime.blocking import blocking, wait_finished
@@ -272,10 +273,14 @@ class RuntimeManager:
             self._management.remove(finished)
             finished.set_result(None)
 
-    async def upload_document(self, session_id, filename, content):
+    async def upload_document(self, session_id: str, uploaded: UploadedFile) -> UploadResult:
         with self._manage(session_id):
+            existing = await blocking(existing_document, session_id, uploaded.content_hash, self._embedding)
+            if existing is not None:
+                return UploadResult(existing, False)
             async with self._semaphore:
-                return await index_document(session_id, filename, content, self._embedding)
+                document = await index_document(session_id, uploaded, self._embedding)
+                return UploadResult(document, True)
 
     async def list_documents(self, session_id):
         with self._manage():

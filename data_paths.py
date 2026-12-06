@@ -34,6 +34,10 @@ class DataPaths:
             raise ValueError("无效的 session_id")
         return self._without_redirects(self.sessions / session_id)
 
+    @property
+    def uploads(self) -> Path:
+        return self._without_redirects(self.root / "uploads")
+
     def document_dir(self, session_id: str) -> Path:
         return self._without_redirects(self.session_dir(session_id) / "documents")
 
@@ -84,7 +88,7 @@ class DataPaths:
 
     def ensure_directories(self) -> None:
         """创建数据根目录和公共子目录，保留现有内容。"""
-        for directory in (self.root, self.sessions, self.rollout_summaries):
+        for directory in (self.root, self.sessions, self.uploads, self.rollout_summaries):
             self._without_redirects(directory).mkdir(parents=True, exist_ok=True)
 
 

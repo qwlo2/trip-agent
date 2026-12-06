@@ -15,7 +15,12 @@ const ACTIVE = new Set(["queued", "running", "cancelling"]);
 const translations = {
     documents: ["会话文件", "Chat files"],
     upload: ["上传文件", "Upload file"],
-    indexing: ["正在建立索引", "Indexing file"],
+    invalidFormat: ["仅支持 TXT 或 Markdown 文件。", "Choose a TXT or Markdown file."],
+    emptyFile: ["文件不能为空。", "The file is empty."],
+    largeFile: ["文件超过 1 MiB。", "The file exceeds 1 MiB."],
+    reusedFile: ["文件已存在，已复用现有文档", "File already exists. Using the existing document."],
+    indexedFile: ["文件上传及索引构建成功", "File uploaded and indexed."],
+    indexing: ["正在上传并建立索引", "Uploading and indexing file"],
     absentFile: ["列表已确认该文件不存在。", "The file is no longer in the list."],
     presentFile: ["列表中仍有该文件。", "The file is still in the list."],
     checkFiles: ["上传结果未确认，请检查文件列表。", "Upload unconfirmed. Check the file list."],
@@ -149,7 +154,7 @@ function appendError(node, error) {
     node.append(detail);
 }
 
-async function request(path, body, method = "GET") {
+async function request(path, body, method = "GET", includeStatus = false) {
     let response;
     try {
         const binary = typeof Blob !== "undefined" && body instanceof Blob;
@@ -172,7 +177,7 @@ async function request(path, body, method = "GET") {
         error.status = response.status;
         throw error;
     }
-    return data;
+    return includeStatus ? {status: response.status, data} : data;
 }
 
 function element(tag, className, text) {
@@ -550,6 +555,7 @@ function resetView(id, title) {
     state.nextPosition = null;
     state.documents = [];
     state.documentRequest = null;
+    $("document-list-error").textContent = "";
     renderDocuments();
     $("document-status").textContent = "";
     delete $("document-status").dataset.i18n;
@@ -872,12 +878,17 @@ async function loadDocuments() {
     try {
         const docs = await request(sessionUrl(id) + "/documents");
         if (current()) {
+            $("document-list-error").textContent = "";
             state.documents = docs;
             renderDocuments();
             return docs;
         }
     } catch (error) {
-        if (current()) appendError($("document-status"), error);
+        if (current()) {
+            const node = $("document-list-error");
+            node.textContent = "";
+            appendError(node, error);
+        }
     }
 }
 
@@ -888,6 +899,16 @@ async function changeDocument(file, doc) {
     const status = $("document-status");
     status.textContent = "";
     delete status.dataset.i18n;
+    if (file) {
+        let invalid;
+        if (!/^.+\.(txt|md|markdown)$/i.test(file.name)) invalid = "invalidFormat";
+        else if (!file.size) invalid = "emptyFile";
+        else if (file.size > 1024 * 1024) invalid = "largeFile";
+        if (invalid) {
+            label(status, invalid);
+            return;
+        }
+    }
     state.sessionAction = file ? "upload" : "delete-document";
     controls();
     let sent = false;
@@ -898,14 +919,14 @@ async function changeDocument(file, doc) {
             await ensureSession(file.name, v);
             if (v !== state.version) return;
             sent = true;
-            await request(sessionUrl(state.sessionId) + "/documents?filename=" + encodeURIComponent(file.name), file, "POST");
+            const result = await request(sessionUrl(state.sessionId) + "/documents?filename=" + encodeURIComponent(file.name), file, "POST", true);
+            if (v === state.version) label(status, result.status === 200 ? "reusedFile" : "indexedFile");
         } else {
             sent = true;
             await request(sessionUrl(state.sessionId) + "/documents/" + encodeURIComponent(doc.document_id), undefined, "DELETE");
         }
-        status.textContent = "";
-        delete status.dataset.i18n;
     } catch (error) {
+        if (v !== state.version) return;
         status.textContent = "";
         delete status.dataset.i18n;
         if (sent && (!error.status || error.status >= 500)) {

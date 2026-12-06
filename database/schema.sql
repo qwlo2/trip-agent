@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS documents (
     file_path TEXT NOT NULL UNIQUE,
     size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
 
+    content_hash TEXT NOT NULL,
     embedding_model TEXT NOT NULL,
     embedding_dimension INTEGER NOT NULL
         CHECK (embedding_dimension > 0),
@@ -117,6 +118,8 @@ CREATE TABLE IF NOT EXISTS documents (
 
 CREATE INDEX IF NOT EXISTS idx_documents_session
 ON documents(session_id, created_at, document_id);
+
+CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(session_id, content_hash);
 
 CREATE TABLE IF NOT EXISTS document_chunks (
     chunk_id TEXT PRIMARY KEY,

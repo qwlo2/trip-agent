@@ -1,9 +1,7 @@
 import json
 import os
 import sqlite3
-import tempfile
 import time
-from pathlib import Path
 from contextlib import closing
 from uuid import uuid4
 
@@ -24,15 +22,17 @@ def list_documents(sid):
     with closing(get_connection()) as conn:
         conn.execute("BEGIN")
         require_session(conn, sid)
-        return [dict(row) for row in conn.execute("""
-            SELECT document_id, filename, size_bytes, created_at,
-                (SELECT count(*) FROM document_chunks c WHERE c.document_id=d.document_id) AS chunk_count
-            FROM documents d WHERE session_id=? ORDER BY created_at, document_id
-        """, (sid,))]
+        return [dict(row) for row in conn.execute(DOCUMENT_SELECT + " ORDER BY created_at, document_id", (sid,))]
+
+
+DOCUMENT_SELECT = """
+    SELECT document_id, filename, size_bytes, created_at,
+        (SELECT count(*) FROM document_chunks c WHERE c.document_id=d.document_id) AS chunk_count
+    FROM documents d WHERE session_id=?
+"""
 
 
 def capacity(conn, sid):
-    require_session(conn, sid)
     count, = conn.execute("SELECT count(*) FROM documents WHERE session_id=?", (sid,)).fetchone()
     if count >= MAX_DOCUMENTS:
         raise DocumentError(422, "会话文档数量已达上限")
@@ -54,29 +54,28 @@ def sync_dir(path):
         os.close(fd)
 
 
-def publish_document(sid, filename, content, chunks, blobs, embedding):
+def publish_document(sid, uploaded, chunks, blobs, embedding):
     did = str(uuid4())
     paths = get_data_paths()
     path = paths.document_file(sid, did)
     path.parent.mkdir(exist_ok=True)
     sync_dir(path.parent.parent)
     created = int(time.time())
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        try:
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
     committing = False
+    moved = False
     try:
+        os.replace(uploaded.path, path)
+        moved = True
+        sync_dir(uploaded.path.parent)
         sync_dir(path.parent)
         with closing(get_connection()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             capacity(conn, sid)
-            conn.execute("INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?)", (
-                did, sid, filename, str(path.relative_to(paths.root)), len(content), embedding.model,
+            conn.execute("""INSERT INTO documents(document_id,session_id,filename,file_path,size_bytes,
+                content_hash,embedding_model,embedding_dimension,embedding_space_id,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""", (
+                did, sid, uploaded.filename, path.relative_to(paths.root).as_posix(), uploaded.size_bytes,
+                uploaded.content_hash, embedding.model,
                 embedding.dimension, embedding.space_id, created))
             conn.executemany("INSERT INTO document_chunks VALUES (?,?,?,?,?,?)", (
                 (str(uuid4()), did, c.chunk_index, json.dumps(c.source), c.content, blob)
@@ -85,9 +84,10 @@ def publish_document(sid, filename, content, chunks, blobs, embedding):
             conn.commit()
     except Exception:
         if not committing or not confirmed(sid, did):
-            path.unlink()
+            if moved:
+                path.unlink()
             raise
-    return dict(document_id=did, filename=filename, size_bytes=len(content), chunk_count=len(chunks), created_at=created)
+    return dict(document_id=did, filename=uploaded.filename, size_bytes=uploaded.size_bytes, chunk_count=len(chunks), created_at=created)
 
 
 def delete_document(sid, did):

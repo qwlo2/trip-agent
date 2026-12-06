@@ -14,7 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from rag.parser import MAX_BYTES, DocumentError
+from rag.parser import DocumentError
+from rag.upload import receive_file
 from agent import SYSTEM_PROMPT
 from history_index import HISTORY_PAGE_SIZE
 from runtime.blocking import blocking, wait_finished
@@ -231,16 +232,13 @@ async def document_error(request, exc):
     return JSONResponse({"detail": str(exc)}, status_code=exc.status)
 
 
-@app.post("/sessions/{session_id}/documents", status_code=201)
+@app.post("/sessions/{session_id}/documents", status_code=201, responses={200: {"description": "复用已有文档"}})
 async def upload_document(request: Request, session_id: NonBlank, filename: NonBlank):
     if request.headers.get("content-type", "").partition(";")[0].lower() != "application/octet-stream":
         raise DocumentError(415, "请上传 application/octet-stream 原始文件")
-    content = bytearray()
-    async for part in request.stream():
-        if len(content) + len(part) > MAX_BYTES:
-            raise DocumentError(413, "文件超过 1 MiB")
-        content.extend(part)
-    return await request.app.state.runtime.upload_document(session_id, filename, bytes(content))
+    async with receive_file(filename, request.stream()) as uploaded:
+        result = await request.app.state.runtime.upload_document(session_id, uploaded)
+    return JSONResponse(result.document, status_code=201 if result.created else 200)
 
 
 @app.get("/sessions/{session_id}/documents")

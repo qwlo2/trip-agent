@@ -97,7 +97,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_document_http_contract(self):
         from test_rag import mock_client
-        from rag.parser import MAX_BYTES
+        from rag.upload import MAX_BYTES
         sid = await self.create()
         url = f"/sessions/{sid}/documents"
         headers = {"Content-Type": "application/octet-stream"}
@@ -113,18 +113,23 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             yield b"a" * MAX_BYTES
             yield b"b"
         self.assertEqual((await upload("x.md", parts())).status_code, 413)
+        self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
         self.assertEqual((await self.http.get("/sessions/missing/documents")).status_code, 404)
         with self.rt._manage(sid):
             self.assertEqual((await upload("a.md", b"text")).status_code, 409)
             self.assertEqual((await self.http.get(url)).json(), [])
+            self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
         result = await upload("行程.md", b"lake")
         self.assertEqual(result.status_code, 201)
         doc = result.json()
+        duplicate = await upload("别名.txt", b"lake")
+        self.assertEqual((duplicate.status_code, duplicate.json()), (200, doc))
         self.assertEqual(set(doc), {"filename", "size_bytes", "created_at", "chunk_count", "document_id"})
         self.assertEqual((await self.http.get(url)).json(), [doc])
         self.rt._embedding.api.embeddings.create.side_effect = None
         self.rt._embedding.api.embeddings.create.return_value.data = []
         self.assertEqual((await upload("bad.md", b"text")).status_code, 502)
+        self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
         path = url + "/" + doc["document_id"]
         self.assertEqual((await self.http.delete(path)).status_code, 204)
         self.assertEqual((await self.http.delete(path)).status_code, 404)

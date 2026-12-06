@@ -912,6 +912,11 @@ test("首次上传保留草稿，上传结果未知只复查列表", async () =>
     const file = new Blob(["lake"]);
     file.name = "<lake>.md";
     p.ctx.Blob = Blob;
+    for (const [bad, message] of [[{name:"x.pdf",size:1}, /仅支持/], [{name:"x.md",size:0}, /不能为空/], [{name:"x.txt",size:1048577}, /超过/]]) {
+        await p.ctx.changeDocument(bad, null);
+        assert.ok(!p.state.sessionId);
+        assert.match(p.elements.get("document-status").textContent, message);
+    }
     const doc = {document_id: "doc", filename: file.name, size_bytes: 4};
     let uploads = 0;
     p.routes.set("/sessions", options => {
@@ -933,6 +938,12 @@ test("首次上传保留草稿，上传结果未知只复查列表", async () =>
     assert.equal(p.state.documents[0].filename, file.name);
     assert.match(p.elements.get("document-list").textContent, /<lake>.md/);
     assert.match(p.elements.get("document-status").textContent, /检查文件列表/);
+    for (const [code, message] of [[201, /索引构建成功/], [200, /复用现有文档/]]) {
+        p.routes.set("/sessions/a/documents?filename=%3Clake%3E.md", () => response(doc, code));
+        await p.ctx.changeDocument(file, null);
+        assert.match(p.elements.get("document-status").textContent, message);
+        assert.equal(input.value, "我的草稿");
+    }
     p.ctx.confirm = () => true;
     p.routes.set("/sessions/a/documents/doc", () => response({detail:"清理失败"}, 500));
     p.routes.set("/sessions/a/documents", () => response([]));
@@ -952,7 +963,12 @@ test("过期文档响应及文档读取错误不干扰 SSE", async () => {
     await p.ctx.loadDocuments();
     release(response([{document_id:"old"}]));
     await old;
-    assert.match(p.elements.get("document-status").textContent, /无法读取/);
+    assert.match(p.elements.get("document-list-error").textContent, /无法读取/);
+    p.elements.get("document-status").textContent = "上传结果未确认";
+    p.routes.set("/sessions/a/documents", () => response([]));
+    await p.ctx.loadDocuments();
+    assert.equal(p.elements.get("document-list-error").textContent, "");
+    assert.equal(p.elements.get("document-status").textContent, "上传结果未确认");
     assert.equal(p.state.documents.length, 0);
     assert.equal(p.state.source, source);
     assert.equal(p.reply(), node);

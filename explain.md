@@ -78,6 +78,22 @@ memmory
     
     ui界面设计：
         暂时不增加登录等设置，只增设置主题和语言（采用i18n，固定字段进行切换，而聊天名称等属于用户数据不自动翻译）
+    
+    RAG模块：
+        采用agentic-RAG，以tool的形式对LLM提供
+        （对于文件上传可能要采用云盘的增量解析/限制上传文件大小的方法，且对服务器的连接数量要有限制）
+        流程：
+           文档解析——>分块——>向量嵌入——>存储（元数据和文档数据）——>检索
+
+           检索时采用2次检索，第一次检索返回的是摘要（chunk），LLM判断需要仔细阅读某部分，再进行原文阅读（产生的tool-reult处理与普通一致）
+
+           在分块时应该提取摘要，然后再embedding，检索时通过向量检索摘要的找回率可能更高，但是成本过高
+
+           实际方案：（分块+embedding原文+摘要动态提取）
+                文件上传采取流式上传+文件去重，接受完毕后再进行chunking等（这里可能也要进行流式进行）
+               chunking时将原文embedding，此时并不生成摘要，在search时采用向量检索原文，在通过动态
+            摘要提取，也就是更具提取的问题，生成摘要返回给LLM，只取前top-k，再由LLM决定是否阅读原文
+               
 
 
     项目围绕五条主线：
@@ -103,15 +119,14 @@ memmory
                     随后分别创建256个md文件存放局部记忆，提供git得到增删改，将其和旧全局记忆给LLM来决定是否更新
 
                 工程调整：
-                   1、由于是异步执行，phase1可能存在领取任务的claim-seq小于实际的seq，增加selected-seq
-                      还是从尾部开始扫描，但是记录成功的seq，删除claim-seq，如果失败，通过input-seq复用claim-seq失败处理
+                   1、由于是异步执行，phase1可能存在领取任务的claim-seq小于实际的seq，增加selected-seq；还是从尾部开始扫描，但是记录成功的seq，删除claim-seq，如果失败，通过input-seq复用claim-seq失败处理
                     2、phase2在新旧记忆交接时，session读取哪个记忆，以及git失败后的处理，对记忆更改加锁
                        在git失败后恢复旧记忆
                     3、全局记忆最终一致性，对于删除的session/不计入全局记忆的sesssion，在下一轮提取中解决
 
         信息检索：
-            对于记忆采用采用Agentic检索，将记忆检索作为工具提供给LLM，LLM决定是否检索
-            TXT、Markdown 通过会话文档检索，图片与视频尚未支持
+            采用Agentic检索，将检索作为工具提供给LLM，LLM决定是否检索
+            RAG与memory都采用agentic，都是2阶段检索，search和read，先search进行关键词检索返回局部摘要，再由LLM决定是否read局部记忆/document
 
         任务取消/恢复：
 
@@ -336,28 +351,17 @@ Agent 重新启动
 1.5记忆检索（参考codex）
    
    不采取强制RAG，而是采用agentic检索，在构建上下文时只会将由sesssion中的message和全局记忆
-进行注入，由LLM根据内容来决定是否检索记忆（这里需要由peomote来给LLM提示）
+进行注入，由LLM根据内容来决定是否检索记忆（这里需要由peompt来给LLM提示）
    检索记忆采用tool，由记忆模块进行注册serach和read-tool（由于是tool-call会进入message
-和event-log）；LLM只在回答最终答案时，会根据具体使用了记忆，返回具体的session-id，在一轮
+和event-log），serach会进行关键词检索返回局部摘要，由LLM决定是否read全文；
+    any	匹配任意关键词
+    all_on_same_line	同一行包含全部关键词
+    all_within_lines	相邻多行包含全部关键词
+
+LLM只在回答最终答案时，会根据具体使用了记忆，返回具体的session-id，在一轮
 turn中多次调用统一记忆，只再增加一次uasge，会进行去重在对sqlite中的usage进行更新
 （全局记忆生成也有token约束，不能无限大，在注入全局记忆时也采用限制，不过会保留开头和结尾，
   并且只计算摘要的token数，检索函数参考codex）
-
-    实施：
-    在compact时暂时不对记忆的检索结果在特殊处理；usage也暂时不做幂等处理
-     
-    文档检索由 Runtime 在会话工具初始化时注册。上传使用 Session Owner 和 Semaphore，
-    分块原文在事务外批量向量化，最终在 worker 内发布文件并事务提交 SQLite 索引。
-    search_documents 使用查询向量扫描当前会话的兼容索引，仅对 Top-K 抽取片段；
-    read_document_chunks 按 ID 读取完整原文。两者均进入普通 Tool Result 和既有记忆流程。
-    配置、API、容量及删除语义见 README 的“会话文档检索”。
-
-   项目主要由3条线构成：
-   一是session的event-log和compact
-   二是session的记忆提取和全局记忆的汇总，也就是记忆pipeline
-   三是记忆的检索，以tool的方式呈现
-  
-
 
 1.6路由模块
    通过在env中配置data目录，让其读取整个然后通过函数返回对应的其他data目录

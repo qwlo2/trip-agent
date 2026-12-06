@@ -4,7 +4,8 @@ import asyncio
 import sqlite3
 from functools import partial
 from pathlib import Path
-from rag.parser import MAX_BYTES
+from contextlib import ExitStack, aclosing
+from rag.upload import receive_file, UPLOAD_BLOCK_SIZE
 
 from agent import SYSTEM_PROMPT
 from runtime.manager import RuntimeManager
@@ -13,9 +14,14 @@ from session_repository import SESSION_PAGE_SIZE, SessionRepository
 from settings_loader import load_compact_settings
 
 
-def read_upload(path):
-    with path.open("rb") as file:
-        return file.read(MAX_BYTES + 1)
+async def local_file_stream(path):
+    stack = ExitStack()
+    try:
+        file = await blocking(lambda: stack.enter_context(path.open("rb")))
+        while part := await blocking(file.read, UPLOAD_BLOCK_SIZE):
+            yield part
+    finally:
+        await blocking(stack.close)
 
 
 async def create_session(create) -> str | None:
@@ -114,8 +120,11 @@ async def main() -> None:
                         break
                 elif command == "/upload":
                     path = Path(argument.strip()).expanduser()
-                    info = await runtime.upload_document(session_id, path.name, await blocking(read_upload, path))
-                    print(info)
+                    async with aclosing(local_file_stream(path)) as stream, receive_file(path.name, stream) as uploaded:
+                        result = await runtime.upload_document(session_id, uploaded)
+                    if not result.created:
+                        print("文件已存在，已复用现有文档")
+                    print(result.document)
                 elif command == "/documents":
                     for info in await runtime.list_documents(session_id):
                         print(info)
