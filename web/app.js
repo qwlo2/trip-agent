@@ -13,6 +13,14 @@ const $ = id => document.getElementById(id);
 const HISTORY_PAGE_SIZE = 20;
 const ACTIVE = new Set(["queued", "running", "cancelling"]);
 const translations = {
+    documents: ["会话文件", "Chat files"],
+    upload: ["上传文件", "Upload file"],
+    indexing: ["正在建立索引", "Indexing file"],
+    absentFile: ["列表已确认该文件不存在。", "The file is no longer in the list."],
+    presentFile: ["列表中仍有该文件。", "The file is still in the list."],
+    checkFiles: ["上传结果未确认，请检查文件列表。", "Upload unconfirmed. Check the file list."],
+    documentPrivacy: ["原文和查询将发送至 Embedding 服务，检索片段可能发送给聊天模型。", "Document text and queries go to the embedding service. Retrieved text may go to the chat model."],
+    removeFile: ["删除文件及索引？聊天历史和长期记忆中的内容仍会保留。", "Delete the file and index? Chat history and long-term memory will retain existing content."],
     settings: ["设置", "Settings"],
     closeSettings: ["关闭设置", "Close settings"],
     appearance: ["外观", "Appearance"],
@@ -119,6 +127,7 @@ function applyLanguage() {
 }
 const storageKey = "trip-agent.lastSession";
 const state = {
+    documents: [], documentRequest: null,
     sessions: [], offset: 0, more: false, listVersion: 0, listBusy: false, sessionAction: null,
     sessionId: null, history: [], incomplete: null, task: null, source: null, preview: null, reasoning: null,
     nextPosition: null, olderRequest: null,
@@ -143,8 +152,9 @@ function appendError(node, error) {
 async function request(path, body, method = "GET") {
     let response;
     try {
+        const binary = typeof Blob !== "undefined" && body instanceof Blob;
         response = await fetch(path, body === undefined ? {method} : {
-            method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+            method, headers: {"Content-Type": binary ? "application/octet-stream" : "application/json"}, body: binary ? body : JSON.stringify(body)
         });
     } catch {
         throw Object.assign(new Error(t("network")), {uiKey: "network"});
@@ -371,6 +381,8 @@ function controls() {
     const managing = state.sessionAction !== null;
     $("welcome").hidden = Boolean(state.history.length || task || state.incomplete !== null ||
         state.loading || state.submitting || state.error || state.phase);
+    $("upload").disabled = managing || state.loading || state.submitting || Boolean(task);
+    $("document-list").inert = $("upload").disabled;
     $("sessions").inert = managing || state.submitting;
     $("more").disabled = managing || state.listBusy || state.submitting || state.loading;
     $("history-nav").hidden = state.nextPosition === null;
@@ -536,6 +548,11 @@ function resetView(id, title) {
     state.version++;
     invalidateOlderRequest();
     state.nextPosition = null;
+    state.documents = [];
+    state.documentRequest = null;
+    renderDocuments();
+    $("document-status").textContent = "";
+    delete $("document-status").dataset.i18n;
     Object.assign(state, {sessionId: id, title, history: [], incomplete: null, task: null,
         submitting: false, stopping: false, loading: Boolean(id), phase: "", error: "", retry: ""});
     if (id) localStorage.setItem(storageKey, id);
@@ -751,6 +768,7 @@ function watch(v, id) {
 }
 
 async function recover(v, scroll, merge = false) {
+    void loadDocuments();
     invalidateOlderRequest();
     const tasks = await request("/tasks");
     if (v !== state.version) return;
@@ -822,6 +840,103 @@ async function refresh() {
     }
 }
 
+async function ensureSession(title, v) {
+    if (state.sessionId) return;
+    const name = Array.from(title.trim().replace(/[\r\n]+/g, " ")).slice(0, 30).join("");
+    const {session_id: id} = await request("/sessions", {name}, "POST");
+    if (state.version !== v) return;
+    state.sessionId = id;
+    state.title = $("title").textContent = name;
+    localStorage.setItem(storageKey, id);
+    await loadSessions(true);
+}
+
+function renderDocuments() {
+    const list = document.createDocumentFragment();
+    for (const doc of state.documents) {
+        const row = element("div", "document-row", "");
+        const remove = element("button", "quiet", "");
+        label(remove, "delete");
+        remove.onclick = () => changeDocument(null, doc);
+        row.append(element("span", "", doc.filename + " · " + doc.size_bytes + " B"), remove);
+        list.append(row);
+    }
+    $("document-list").replaceChildren(list);
+    $("document-panel").hidden = !state.documents.length;
+}
+
+async function loadDocuments() {
+    const id = state.sessionId, version = state.version, token = {};
+    state.documentRequest = token;
+    const current = () => state.documentRequest === token && version === state.version && id === state.sessionId;
+    try {
+        const docs = await request(sessionUrl(id) + "/documents");
+        if (current()) {
+            state.documents = docs;
+            renderDocuments();
+            return docs;
+        }
+    } catch (error) {
+        if (current()) appendError($("document-status"), error);
+    }
+}
+
+async function changeDocument(file, doc) {
+    if ($("upload").disabled) return;
+    if (doc && !window.confirm(doc.filename + "\n" + t("removeFile"))) return;
+    const v = state.version;
+    const status = $("document-status");
+    status.textContent = "";
+    delete status.dataset.i18n;
+    state.sessionAction = file ? "upload" : "delete-document";
+    controls();
+    let sent = false;
+    let unknownDelete = false;
+    try {
+        if (file) {
+            label(status, "indexing");
+            await ensureSession(file.name, v);
+            if (v !== state.version) return;
+            sent = true;
+            await request(sessionUrl(state.sessionId) + "/documents?filename=" + encodeURIComponent(file.name), file, "POST");
+        } else {
+            sent = true;
+            await request(sessionUrl(state.sessionId) + "/documents/" + encodeURIComponent(doc.document_id), undefined, "DELETE");
+        }
+        status.textContent = "";
+        delete status.dataset.i18n;
+    } catch (error) {
+        status.textContent = "";
+        delete status.dataset.i18n;
+        if (sent && (!error.status || error.status >= 500)) {
+            if (file) {
+                const note = document.createElement("span");
+                label(note, "checkFiles");
+                status.append(note);
+            } else unknownDelete = true;
+        }
+        appendError(status, error);
+    } finally {
+        if (v === state.version) {
+            const docs = state.sessionId ? await loadDocuments() : null;
+            if (unknownDelete && docs) {
+                const note = document.createElement("span");
+                label(note, docs.some(item => item.document_id === doc.document_id) ? "presentFile" : "absentFile");
+                status.append(" ", note);
+            }
+            state.sessionAction = null;
+            controls();
+        }
+    }
+}
+
+$("upload").onclick = () => $("document-file").click();
+$("document-file").onchange = event => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (file) return changeDocument(file, null);
+};
+
 async function submit(event) {
     event.preventDefault();
     if ($("send").disabled) return;
@@ -833,13 +948,9 @@ async function submit(event) {
     controls();
     try {
         if (!state.sessionId) {
-            const name = Array.from(question.trim().replace(/[\r\n]+/g, " ")).slice(0, 30).join("");
-            const {session_id: id} = await request("/sessions", {name}, "POST");
+            await ensureSession(question, v);
             if (v !== state.version) return;
-            state.sessionId = id;
-            state.title = name;
-            localStorage.setItem(storageKey, id);
-            await loadSessions(true);
+            void loadDocuments();
         }
         const accepted = await request(sessionUrl(state.sessionId) + "/tasks", {question, language}, "POST");
         if (v !== state.version) return;

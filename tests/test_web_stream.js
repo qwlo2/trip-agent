@@ -109,6 +109,7 @@ async function page({turn = null, kind = "turn", history = [oldTurn], storage = 
             if (routes.has(url)) return routes.get(url)(options);
             if (url === "/health") return response({status: "running"});
             if (url.startsWith("/sessions?")) return response([{session_id: "a", name: "旅行"}]);
+            if (url.endsWith("/documents")) return response([]);
             if (url.endsWith("/open")) return response(null, 204);
             const page = url.match(/^\/sessions\/[^/]+\/messages\?limit=20(?:&position=(\d+))?$/);
             if (page) {
@@ -902,4 +903,57 @@ test("新聊天创建期间改变设置，任务沿用点击发送时的语言",
     create(response({session_id: "a"}));
     await pending;
     assert.deepEqual(submitted, {question: "原文", language: "en"});
+});
+
+test("首次上传保留草稿，上传结果未知只复查列表", async () => {
+    const p = await page({storage: new Map()});
+    const input = p.elements.get("question");
+    input.value = "我的草稿";
+    const file = new Blob(["lake"]);
+    file.name = "<lake>.md";
+    p.ctx.Blob = Blob;
+    const doc = {document_id: "doc", filename: file.name, size_bytes: 4};
+    let uploads = 0;
+    p.routes.set("/sessions", options => {
+        assert.deepEqual(JSON.parse(options.body), {name: file.name});
+        return response({session_id:"a"});
+    });
+    p.routes.set("/sessions/a/documents?filename=%3Clake%3E.md", options => {
+        assert.equal(options.body, file);
+        assert.equal(options.headers["Content-Type"], "application/octet-stream");
+        assert.ok(p.elements.get("send").disabled);
+        uploads++;
+        throw Error("lost response");
+    });
+    p.routes.set("/sessions/a/documents", () => response([doc]));
+    await p.ctx.changeDocument(file, null);
+    assert.equal(uploads, 1);
+    assert.equal(input.value, "我的草稿");
+    assert.equal(p.state.sessionId, "a");
+    assert.equal(p.state.documents[0].filename, file.name);
+    assert.match(p.elements.get("document-list").textContent, /<lake>.md/);
+    assert.match(p.elements.get("document-status").textContent, /检查文件列表/);
+    p.ctx.confirm = () => true;
+    p.routes.set("/sessions/a/documents/doc", () => response({detail:"清理失败"}, 500));
+    p.routes.set("/sessions/a/documents", () => response([]));
+    await p.ctx.changeDocument(null, doc);
+    assert.equal(p.state.documents.length, 0);
+    assert.match(p.elements.get("document-status").textContent, /清理失败.*不存在/);
+});
+
+test("过期文档响应及文档读取错误不干扰 SSE", async () => {
+    const p = await page();
+    const source = p.state.source, node = p.reply();
+    assert.equal(p.elements.get("upload").disabled, true);
+    let release;
+    p.routes.set("/sessions/a/documents", () => new Promise(resolve => {release = resolve;}));
+    const old = p.ctx.loadDocuments();
+    p.routes.set("/sessions/a/documents", () => response({detail:"无法读取"}, 500));
+    await p.ctx.loadDocuments();
+    release(response([{document_id:"old"}]));
+    await old;
+    assert.match(p.elements.get("document-status").textContent, /无法读取/);
+    assert.equal(p.state.documents.length, 0);
+    assert.equal(p.state.source, source);
+    assert.equal(p.reply(), node);
 });

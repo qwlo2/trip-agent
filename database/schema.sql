@@ -95,3 +95,42 @@ CREATE TABLE IF NOT EXISTS memory_jobs (
 
     PRIMARY KEY (kind, job_key)
 );
+
+CREATE TABLE IF NOT EXISTS documents (
+    document_id TEXT PRIMARY KEY,
+
+    session_id TEXT NOT NULL
+        REFERENCES sessions(session_id)
+        ON DELETE CASCADE,
+
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+
+    embedding_model TEXT NOT NULL,
+    embedding_dimension INTEGER NOT NULL
+        CHECK (embedding_dimension > 0),
+    embedding_space_id TEXT NOT NULL,
+
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_documents_session
+ON documents(session_id, created_at, document_id);
+
+CREATE TABLE IF NOT EXISTS document_chunks (
+    chunk_id TEXT PRIMARY KEY,
+
+    document_id TEXT NOT NULL
+        REFERENCES documents(document_id)
+        ON DELETE CASCADE,
+
+    chunk_index INTEGER NOT NULL
+        CHECK (chunk_index >= 0),
+
+    source TEXT NOT NULL,
+    content TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+
+    UNIQUE(document_id, chunk_index)
+);

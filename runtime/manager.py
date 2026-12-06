@@ -14,6 +14,10 @@ from client import AsyncTripClient
 from memory.settings_loader import load_config
 from memory.memory_maneger import MemoryManager
 from history_index import HISTORY_PAGE_SIZE
+from rag.embedding import EmbeddingClient
+from rag.indexer import index_document
+from rag import store
+from rag.tools import register_rag_tools
 from runtime.blocking import blocking, wait_finished
 from runtime.events import TaskEvent, TaskEventBuffer
 from runtime.task import TaskKind, TaskRecord, TaskStatus
@@ -54,13 +58,15 @@ class RuntimeManager:
 
     def __init__(self, directory: SessionRepository, *, max_concurrent_tasks: int = 4,
                  max_pending_tasks: int = 32, max_completed_tasks: int = 128,
-                 client_factory=AsyncTripClient, executor_factory=ToolExecutor):
+                 client_factory=AsyncTripClient, executor_factory=ToolExecutor, embedding_factory=EmbeddingClient.configured):
         """配置会话目录、客户端与工具执行器工厂，以及运行任务、未结束任务和保留记录的容量。"""
         if any(type(n) is not int or n < 1 for n in (max_concurrent_tasks, max_pending_tasks, max_completed_tasks)):
             raise ValueError("Runtime 容量必须为正整数")
         self._directory = directory
         self._client_factory = client_factory
         self._executor_factory = executor_factory
+        self._embedding_factory = embedding_factory
+        self._embedding = None
         self._client = None
         self._sessions: dict[str, GuideAgent] = {}
         # 只有不能构造 Session 的加载故障才在这里保存，已发布会话使用 Session.failure_reason。
@@ -89,14 +95,13 @@ class RuntimeManager:
         try:
             self._semaphore = asyncio.Semaphore(self._limit)
             self._client = self._client_factory()
+            self._embedding = self._embedding_factory()
             self._memory = MemoryManager(self._client, asyncio.Lock(), await blocking(load_config))
             await self._memory.recover()
             self._memory_task = asyncio.create_task(self._memory.run_forever())
             self.state = RuntimeState.RUNNING
         except BaseException:
-            if self._client is not None:
-                await self._client.close()
-            self.state = RuntimeState.CLOSED
+            await self._close_clients()
             raise
 
     def _check_loop(self) -> None:
@@ -165,6 +170,7 @@ class RuntimeManager:
                 raise
             executor = await blocking(self._executor_factory)
             await executor.initialize()
+            register_rag_tools(executor, session_id, self._embedding)
             self._sessions[session_id] = GuideAgent(self._client, executor, session, memory_prompt=self._memory.prompt)
         return self._sessions[session_id]
 
@@ -266,6 +272,19 @@ class RuntimeManager:
             self._management.remove(finished)
             finished.set_result(None)
 
+    async def upload_document(self, session_id, filename, content):
+        with self._manage(session_id):
+            async with self._semaphore:
+                return await index_document(session_id, filename, content, self._embedding)
+
+    async def list_documents(self, session_id):
+        with self._manage():
+            return await blocking(store.list_documents, session_id)
+
+    async def delete_document(self, session_id, document_id):
+        with self._manage(session_id):
+            return await blocking(store.delete_document, session_id, document_id, finish_on_cancel=True)
+
     async def create_session(self, name: str) -> str:
         """通过会话目录创建会话和初始日志，返回新会话 ID。"""
         with self._manage():
@@ -345,5 +364,15 @@ class RuntimeManager:
                                            self._memory_task, return_exceptions=True),
                             finish_on_cancel=True)
         self._sessions.clear()
-        await wait_finished(asyncio.create_task(self._client.close()), finish_on_cancel=True)
-        self.state = RuntimeState.CLOSED
+        await wait_finished(asyncio.create_task(self._close_clients()), finish_on_cancel=True)
+
+    async def _close_clients(self):
+        try:
+            if self._embedding is not None:
+                await self._embedding.close()
+        finally:
+            try:
+                if self._client is not None:
+                    await self._client.close()
+            finally:
+                self.state = RuntimeState.CLOSED

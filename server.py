@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from rag.parser import MAX_BYTES, DocumentError
 from agent import SYSTEM_PROMPT
 from history_index import HISTORY_PAGE_SIZE
 from runtime.blocking import blocking, wait_finished
@@ -224,3 +225,31 @@ async def task_events(request: Request, task_id: NonBlank, after: str = "0",
             yield frame(event)
 
     return StreamingResponse(encode(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+@app.exception_handler(DocumentError)
+async def document_error(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+
+@app.post("/sessions/{session_id}/documents", status_code=201)
+async def upload_document(request: Request, session_id: NonBlank, filename: NonBlank):
+    if request.headers.get("content-type", "").partition(";")[0].lower() != "application/octet-stream":
+        raise DocumentError(415, "请上传 application/octet-stream 原始文件")
+    content = bytearray()
+    async for part in request.stream():
+        if len(content) + len(part) > MAX_BYTES:
+            raise DocumentError(413, "文件超过 1 MiB")
+        content.extend(part)
+    return await request.app.state.runtime.upload_document(session_id, filename, bytes(content))
+
+
+@app.get("/sessions/{session_id}/documents")
+async def list_documents(request: Request, session_id: NonBlank):
+    return await request.app.state.runtime.list_documents(session_id)
+
+
+@app.delete("/sessions/{session_id}/documents/{document_id}", status_code=204)
+async def delete_document(request: Request, session_id: NonBlank, document_id: NonBlank):
+    if not await request.app.state.runtime.delete_document(session_id, document_id):
+        raise DocumentError(404, "文档不存在")
+    return Response(status_code=204)

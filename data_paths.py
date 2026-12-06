@@ -1,5 +1,6 @@
 """Resolve all agent data paths from the project-root configuration."""
 
+from uuid import UUID
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +33,20 @@ class DataPaths:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
             raise ValueError("无效的 session_id")
         return self._without_redirects(self.sessions / session_id)
+
+    def document_dir(self, session_id: str) -> Path:
+        return self._without_redirects(self.session_dir(session_id) / "documents")
+
+    def document_file(self, session_id: str, document_id: str) -> Path:
+        if str(UUID(document_id)) != document_id:
+            raise ValueError("无效的文档 ID")
+        return self._without_redirects(self.document_dir(session_id) / document_id)
+
+    def resolve_document_file(self, session_id: str, document_id: str, stored: str) -> Path:
+        path = self.document_file(session_id, document_id)
+        if stored != path.relative_to(self.root).as_posix():
+            raise ValueError("文档路径归属异常")
+        return path
 
     def event_log(self, session_id: str) -> Path:
         """返回新会话使用的 events.jsonl 路径。"""

@@ -486,3 +486,13 @@ Agent 应检查结束原因；无效的工具参数 JSON 会直接抛出解析�
 FastAPI 的 HTTP 层将参数错误、任务或会话不存在、会话占用、Runtime 拒绝操作、会话管理失败及未知服务端异常映射为安全响应。不得向 HTTP 客户端返回任意异常的原文或 traceback。
 
 如已有 SDK `ChatCompletion` 对象，可直接调用 `AsyncTripClient.parse_response(response)`。
+
+### 会话文档检索
+
+配置项目根目录的 EMBEDDING_BASE_URL、EMBEDDING_API_KEY、EMBEDDING_MODEL、EMBEDDING_DIMENSION 和 EMBEDDING_SPACE_ID，超时由 EMBEDDING_TIMEOUT 控制（默认 30 秒）。未启用时仍可聊天。使用支持完整 2000 字符输入、32 条及 64 KiB 批量请求的兼容服务；超限请求失败时不会发布索引。
+
+在输入框左侧选择 UTF-8 TXT 或 Markdown（每次一个、最多 1 MiB，每会话最多 20 个）。CLI 使用 `/upload <路径>`、`/documents`、`/delete-document <ID>`。HTTP 使用 POST /sessions/{id}/documents?filename=…（application/octet-stream）、GET 同一集合以及 DELETE /sessions/{id}/documents/{document_id}。
+
+原始文件位于 sessions/{id}/documents/{UUID}。SQLite 将完整分块与归一化小端 float32 向量一起发布。文件和数据库分别提交，崩溃可能留下未被引用的文件。模型通过 search_documents 检索当前会话：精确扫描兼容向量，按余弦相似度选择 Top-K 并从原文抽取片段。需要核实细节时通过 read_document_chunks 按 ID 读取原文。精确扫描成本随分块数和维度线性增长。变更向量空间后需更新 SPACE_ID，删除并重新上传旧索引。本版支持纯文本，不提供在线迁移。
+
+远程 Embedding 服务接收文件原文和查询；聊天模型可接收命中片段及完整分块。文件删除不会擦除已经进入聊天历史或长期记忆的内容。会话限制适用于直接检索，长期记忆仍可能跨会话使用。

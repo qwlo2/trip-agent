@@ -174,6 +174,11 @@ class SessionRepository:
                     (session_id,),
                 )
                 conn.execute("DELETE FROM stage1_outputs WHERE session_id = ?", (session_id,))
+                document_dir = self.paths.document_dir(session_id)
+                documents = [self.paths.resolve_document_file(session_id, doc_id, stored)
+                             for doc_id, stored in conn.execute(
+                                 "SELECT document_id,file_path FROM documents WHERE session_id=?", (session_id,))]
+
                 conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
                 if row["allow_global"] and row["rollout_summary"]:
                     conn.execute(_ADVANCE_PHASE2_SQL, (int(time.time()),))
@@ -189,11 +194,16 @@ class SessionRepository:
                     raise SessionIntegrityError("无法确认会话删除事务结果") from exc
                 if exists:
                     raise commit_error
-            for file in (path, path.with_name("turns.idx")):
+            for file in (path, path.with_name("turns.idx"), *documents):
                 try:
                     file.unlink(missing_ok=True)
                 except OSError as exc:
                     raise LogCleanupError(f"数据库已删除会话，日志清理失败：{file}") from exc
+            if document_dir.exists():
+                try:
+                    document_dir.rmdir()
+                except OSError as exc:
+                    raise LogCleanupError("会话已删除，文档目录清理失败") from exc
             return True
 
     def create(self, name: str) -> str:

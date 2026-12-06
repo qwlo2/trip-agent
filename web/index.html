@@ -24,6 +24,7 @@
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24"><path d="m7 14 8-8a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7l10-10"/></symbol>
     <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></symbol>
     <symbol id="icon-bottom" viewBox="0 0 24 24"><path d="M12 4v13m-5-5 5 5 5-5M5 21h14"/></symbol>
     <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
@@ -72,7 +73,15 @@
       <button id="bottom" class="icon-button" type="button" aria-label="返回底部" data-label="bottom" title="返回底部" hidden><svg class="icon" aria-hidden="true"><use href="#icon-bottom"></use></svg></button>
       <div id="feedback" role="status" aria-live="polite"></div>
       <button class="quiet" id="retry" type="button" hidden data-i18n="reload">重新加载</button>
+      <details id="document-panel" hidden>
+        <summary data-i18n="documents">会话文件</summary>
+        <div id="document-list"></div>
+        <small data-i18n="documentPrivacy"></small>
+      </details>
+      <div id="document-status" role="status"></div>
       <form id="composer">
+        <button id="upload" class="icon-button" type="button" data-label="upload" data-tooltip="documentPrivacy" title="上传文件"><svg class="icon"><use href="#icon-file"></use></svg></button>
+        <input id="document-file" type="file" accept=".txt,.md,.markdown" hidden>
         <textarea id="question" rows="1" placeholder="输入你的旅行问题" aria-label="旅行问题" data-label="question" data-tooltip="hint" title="Enter 发送 · Shift + Enter 换行"></textarea>
         <div class="actions">
           <button id="send" class="icon-button" type="submit" aria-label="发送问题" data-label="send" title="发送问题" disabled><svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg></button>

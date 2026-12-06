@@ -1,13 +1,21 @@
 """命令行导游问答入口。"""
 
 import asyncio
+import sqlite3
 from functools import partial
+from pathlib import Path
+from rag.parser import MAX_BYTES
 
 from agent import SYSTEM_PROMPT
 from runtime.manager import RuntimeManager
 from runtime.blocking import blocking, wait_finished
 from session_repository import SESSION_PAGE_SIZE, SessionRepository
 from settings_loader import load_compact_settings
+
+
+def read_upload(path):
+    with path.open("rb") as file:
+        return file.read(MAX_BYTES + 1)
 
 
 async def create_session(create) -> str | None:
@@ -82,7 +90,7 @@ async def main() -> None:
         if session_id is None:
             return
         await runtime.start()
-        print("导游已就绪。/sessions 或 /switch 切换，/clear 新建，/compact 压缩，"
+        print("导游已就绪。/upload <路径>、/documents、/delete-document <ID> 管理文件。/sessions 或 /switch 切换，/clear 新建，/compact 压缩，"
               "/tasks 列表，/status、/watch、/wait、/result、/cancel 后接任务 ID，/exit 退出。")
         while True:
             question = (await asyncio.to_thread(input, "你：")).strip()
@@ -104,6 +112,17 @@ async def main() -> None:
                     session_id = await create_session(runtime.create_session)
                     if session_id is None:
                         break
+                elif command == "/upload":
+                    path = Path(argument.strip()).expanduser()
+                    info = await runtime.upload_document(session_id, path.name, await blocking(read_upload, path))
+                    print(info)
+                elif command == "/documents":
+                    for info in await runtime.list_documents(session_id):
+                        print(info)
+                elif command == "/delete-document":
+                    confirm = await asyncio.to_thread(input, "删除文件与索引，历史与长期记忆仍保留。确认？[y/N] ")
+                    if confirm.lower() == "y":
+                        print("已删除" if await runtime.delete_document(session_id, argument.strip()) else "文档不存在")
                 elif command == "/compact":
                     print(runtime.submit_compact(session_id))
                 elif command == "/watch":
@@ -123,7 +142,7 @@ async def main() -> None:
                         print(item["error"] or item["answer"] or item["result"] or item["status"])
                 else:
                     print(runtime.submit(session_id, question))
-            except (ValueError, KeyError, RuntimeError) as exc:
+            except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error) as exc:
                 print(str(exc))
     except EOFError:
         pass

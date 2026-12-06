@@ -425,3 +425,7 @@ dialog input { width: 100%; padding: 8px 10px; }
 @media (max-height: 340px) {
   #question { max-height: 25dvh; }
 }
+#document-panel { max-height: 20dvh; overflow: auto; font-size: .875rem; }
+#document-panel summary { cursor: pointer; }
+.document-row { display: flex; align-items: center; justify-content: space-between; overflow-wrap: anywhere; }
+#document-status, #document-panel small { color: var(--muted); font-size: .8rem; }

@@ -111,7 +111,7 @@ memmory
 
         信息检索：
             对于记忆采用采用Agentic检索，将记忆检索作为工具提供给LLM，LLM决定是否检索
-            其他信息（文件，图片视频）后续加入RAG技术
+            TXT、Markdown 通过会话文档检索，图片与视频尚未支持
 
         任务取消/恢复：
 
@@ -346,8 +346,11 @@ turn中多次调用统一记忆，只再增加一次uasge，会进行去重在�
     实施：
     在compact时暂时不对记忆的检索结果在特殊处理；usage也暂时不做幂等处理
      
-    后续可以增加RAG，将search-tool进行混合检索，分别从现有的文本检索+向量检索得出答案
-  再进行去重、排序，得到检索结果。
+    文档检索由 Runtime 在会话工具初始化时注册。上传使用 Session Owner 和 Semaphore，
+    分块原文在事务外批量向量化，最终在 worker 内发布文件并事务提交 SQLite 索引。
+    search_documents 使用查询向量扫描当前会话的兼容索引，仅对 Top-K 抽取片段；
+    read_document_chunks 按 ID 读取完整原文。两者均进入普通 Tool Result 和既有记忆流程。
+    配置、API、容量及删除语义见 README 的“会话文档检索”。
 
    项目主要由3条线构成：
    一是session的event-log和compact

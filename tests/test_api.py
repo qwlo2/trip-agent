@@ -95,6 +95,40 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((response.status_code, response.json()["status"]), (202, "queued"))
         return response.json()["task_id"]
 
+    async def test_document_http_contract(self):
+        from test_rag import mock_client
+        from rag.parser import MAX_BYTES
+        sid = await self.create()
+        url = f"/sessions/{sid}/documents"
+        headers = {"Content-Type": "application/octet-stream"}
+
+        async def upload(name, content):
+            return await self.http.post(url, params={"filename": name}, content=content, headers=headers)
+        self.assertEqual((await upload("test.md", b"text")).status_code, 503)
+        self.rt._embedding = mock_client()
+        for name, content, status in [("a.pdf", b"text", 415), ("a.md", b"\xff", 422),
+                                      ("../private.md", b"a", 422), ("empty.md", b"", 422)]:
+            self.assertEqual((await upload(name, content)).status_code, status)
+        async def parts():
+            yield b"a" * MAX_BYTES
+            yield b"b"
+        self.assertEqual((await upload("x.md", parts())).status_code, 413)
+        self.assertEqual((await self.http.get("/sessions/missing/documents")).status_code, 404)
+        with self.rt._manage(sid):
+            self.assertEqual((await upload("a.md", b"text")).status_code, 409)
+            self.assertEqual((await self.http.get(url)).json(), [])
+        result = await upload("行程.md", b"lake")
+        self.assertEqual(result.status_code, 201)
+        doc = result.json()
+        self.assertEqual(set(doc), {"filename", "size_bytes", "created_at", "chunk_count", "document_id"})
+        self.assertEqual((await self.http.get(url)).json(), [doc])
+        self.rt._embedding.api.embeddings.create.side_effect = None
+        self.rt._embedding.api.embeddings.create.return_value.data = []
+        self.assertEqual((await upload("bad.md", b"text")).status_code, 502)
+        path = url + "/" + doc["document_id"]
+        self.assertEqual((await self.http.delete(path)).status_code, 204)
+        self.assertEqual((await self.http.delete(path)).status_code, 404)
+
     async def test_turn_language_validation_default_and_session_history(self):
         sid = await self.create()
         url = f"/sessions/{sid}/tasks"
