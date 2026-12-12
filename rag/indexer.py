@@ -1,10 +1,16 @@
 import struct
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from data_paths import get_data_paths
 from database.sqlite import get_connection
 from runtime.blocking import blocking
 from rag import store
 from rag.retriever import check_space, spaces
-from rag.chunker import split_chunks
+from rag.chunker import Chunk, split_chunks
+from rag.embedding import BATCH_BYTES, MAX_BATCH
 from rag.parser import DocumentError, parse_document
 
 
@@ -12,7 +18,7 @@ def existing_document(sid, content_hash, embedding):
     with closing(get_connection()) as conn:
         store.require_session(conn, sid)
         row = conn.execute(store.DOCUMENT_SELECT +
-                           " AND content_hash=? ORDER BY created_at, document_id LIMIT 1", (sid, content_hash)).fetchone()
+                           " AND content_hash=?", (sid, content_hash)).fetchone()
         if embedding is not None:
             check_space(spaces(sid), embedding)
         if row is not None:
@@ -22,8 +28,21 @@ def existing_document(sid, content_hash, embedding):
             raise DocumentError(503, "Embedding 未配置")
 
 
-def prepare(uploaded):
-    return split_chunks(parse_document(uploaded.path, uploaded.filename))
+def iter_batches(chunks: Iterable[Chunk]) -> Iterator[list[Chunk]]:
+    batch = []
+    size = 0
+    for chunk in chunks:
+        length = len(chunk.content.encode("utf-8"))
+        if length > BATCH_BYTES:
+            raise DocumentError(422, "Embedding 输入超限")
+        if len(batch) == MAX_BATCH or size + length > BATCH_BYTES:
+            yield batch
+            batch = []
+            size = 0
+        batch.append(chunk)
+        size += length
+    if batch:
+        yield batch
 
 
 def encode(vectors, dimension):
@@ -32,8 +51,25 @@ def encode(vectors, dimension):
 
 
 async def index_document(session_id, uploaded, embedding):
-    chunks = await blocking(prepare, uploaded)
-    vectors = await embedding.embed_texts([chunk.content for chunk in chunks])
-    blobs = await blocking(encode, vectors, embedding.dimension)
-    return await blocking(store.publish_document, session_id, uploaded, chunks, blobs, embedding,
-                          finish_on_cancel=True)
+    stack = ExitStack()
+
+    def open_pipeline():
+        directory = stack.enter_context(TemporaryDirectory(prefix="staging-", dir=get_data_paths().uploads))
+        path = Path(directory) / "index.db"
+        store.init_staging(path)
+        texts = stack.enter_context(closing(parse_document(uploaded.path)))
+        chunks = stack.enter_context(closing(split_chunks(texts)))
+        batches = stack.enter_context(closing(iter_batches(chunks)))
+        return path, batches
+
+    try:
+        path, batches = await blocking(open_pipeline)
+        while (batch := await blocking(next, batches, None)) is not None:
+            vectors = await embedding.embed_texts([chunk.content for chunk in batch])
+            blobs = await blocking(encode, vectors, embedding.dimension)
+            await blocking(store.stage_batch, path, batch, blobs)
+            del batch, vectors, blobs
+        return await blocking(store.publish_document, session_id, uploaded, path, embedding,
+                              finish_on_cancel=True)
+    finally:
+        await blocking(stack.close, finish_on_cancel=True)

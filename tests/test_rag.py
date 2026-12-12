@@ -2,9 +2,11 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 import sqlite3
 import struct
 import threading
+import tracemalloc
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -13,11 +15,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from data_paths import get_data_paths
-from database.sqlite import get_connection, init_database
+from database.sqlite import get_connection
 from rag import store
-from rag.chunker import split_chunks
-from rag.embedding import EmbeddingClient, decode
-from rag.parser import DocumentError, parse_document, validate_filename
+from rag.chunker import CHUNK_SIZE, split_chunks
+from rag.embedding import BATCH_BYTES, MAX_BATCH, EmbeddingClient, decode
+from rag.parser import READ_SIZE, DocumentError, parse_document, validate_filename
 from rag.upload import receive_file, UPLOAD_BLOCK_SIZE
 from rag.snippet import extract_snippet
 from runtime.manager import RuntimeManager, RuntimeState, SessionBusy
@@ -69,10 +71,10 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
             validate_filename(filename)
             path = get_data_paths().uploads / "input"
             path.write_bytes(data)
-            return parse_document(path, filename)
+            return list(parse_document(path))
 
         text = "湖" * 1999 + "\n# Price １２３\n"
-        chunks = split_chunks(parse("测试.MARKDOWN", text.encode("utf-8-sig")))
+        chunks = list(split_chunks(parse("测试.MARKDOWN", text.encode("utf-8-sig"))))
         self.assertEqual("".join(c.content for c in chunks), text)
         self.assertEqual(chunks[0].source["line_end"], 1)
         self.assertEqual(chunks[1].source, dict(type="text",char_start=2000,char_end=len(text),line_start=2,line_end=2))
@@ -86,6 +88,31 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
                               ("a.md", b""), ("a.txt", b"   "), ("a.txt", b"a\0b")]:
             with self.assertRaises(DocumentError):
                 parse(name, content)
+
+    def test_chunk_boundaries_and_source(self):
+        # 第一个窗口以 CRLF 结束，第二个窗口给末尾空白让出一个字符。
+        expected = ["湖🙂" * 999 + "\r\n", "x" * 1999, "y \n"]
+        text = "".join(expected)
+        for width in (1, 1999, 2000, 2001, 8192):
+            with self.subTest(width=width):
+                parts = (text[i:i + width] for i in range(0, len(text), width))
+                chunks = list(split_chunks(parts))
+                self.assertEqual([c.content for c in chunks], expected)
+                self.assertEqual([c.chunk_index for c in chunks], [0, 1, 2])
+                self.assertEqual([c.source for c in chunks], [
+                    dict(type="text", char_start=0, char_end=2000, line_start=1, line_end=1),
+                    dict(type="text", char_start=2000, char_end=3999, line_start=2, line_end=2),
+                    dict(type="text", char_start=3999, char_end=4002, line_start=2, line_end=2),
+                ])
+        path = get_data_paths().uploads / "input"
+        text = "x" * (READ_SIZE - 4) + "🙂湖" * READ_SIZE + "\r\nlast"
+        path.write_bytes(text.encode("utf-8-sig"))
+        parts = list(parse_document(path))
+        self.assertEqual(len(parts[0]), READ_SIZE)
+        self.assertEqual("".join(parts), text)
+        chunks = list(split_chunks(parts))
+        self.assertEqual("".join(c.content for c in chunks), text)
+        self.assertTrue(all(c.content.strip() and len(c.content) <= CHUNK_SIZE for c in chunks))
 
     async def test_raw_hash_and_interrupted_stream(self):
         raw = b"\xef\xbb\xbf" + b"line\r\n " * 12000
@@ -132,11 +159,11 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_during_parse_keeps_file_until_worker_finishes(self):
         entered, release = threading.Event(), threading.Event()
-        def parse(path, name):
+        def parse(path):
             entered.set()
             if not release.wait(5):
                 raise TimeoutError
-            return parse_document(path, name)
+            yield from parse_document(path)
 
         with patch("rag.indexer.parse_document", parse):
             job = asyncio.create_task(self.upload(self.sid, "file.md", b"input"))
@@ -157,7 +184,9 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
         doc = await self.upload(self.sid, "a.md", b"text")
         with closing(get_connection()) as conn:
             chunks = list(conn.execute("SELECT * FROM document_chunks"))
-            with patch("rag.indexer.prepare", side_effect=AssertionError), patch.object(store, "MAX_DOCUMENTS", 1):
+            with (patch("rag.indexer.parse_document", side_effect=AssertionError),
+                  patch.object(store, "init_staging", side_effect=AssertionError),
+                  patch.object(store, "MAX_DOCUMENTS", 1)):
                 self.assertEqual(await self.upload(self.sid, "alias.md", b"text"), doc)
                 self.embedding.space_id = "changed"
                 for data in (b"text", b"other"):
@@ -177,34 +206,190 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
             await self.upload("missing", "a.md", b"text")
         self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
 
-    async def test_legacy_hash_backfill(self):
+    async def test_pull_batches_and_publish(self):
         paths = get_data_paths()
-        raw = b"a" * (UPLOAD_BLOCK_SIZE + 9)
-        first = await self.upload(self.sid, "first.txt", raw)
-        second = await self.upload(self.sid, "second.txt", raw + b"b")
-        path = paths.document_file(self.sid, second["document_id"])
+        # 第一批受数量限制，后续批次受 UTF-8 字节限制。
+        texts = [f"lake{i}".ljust(CHUNK_SIZE, "x") for i in range(32)]
+        texts.extend(str(i).ljust(CHUNK_SIZE, "湖") for i in range(21))
+        raw = "".join(texts).encode("utf-8-sig")
+        consumed = 0
+        entered, release = asyncio.Event(), asyncio.Event()
+        create = self.embedding.api.embeddings.create
+        respond = create.side_effect
+        stage = store.stage_batch
+        staged = 0
+
+        def observe(path):
+            nonlocal consumed
+            for part in parse_document(path):
+                consumed += len(part)
+                yield part
+
+        async def embed(**kwargs):
+            if not staged:
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+            return await respond(**kwargs)
+
+        def save(path, batch, blobs):
+            nonlocal staged
+            if not staged:
+                self.assertEqual(consumed, first_read)
+            self.assertEqual(batch[0].chunk_index, staged)
+            stage(path, batch, blobs)
+            staged += len(batch)
+            self.assertTrue(path.is_file())
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM staged_chunks").fetchone()[0], staged)
+            with closing(get_connection()) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM document_chunks").fetchone()[0], 0)
+            self.assertEqual(store.list_documents(self.sid), [])
+
+        create.side_effect = embed
+        with patch("rag.indexer.parse_document", observe), patch.object(store, "stage_batch", save):
+            job = asyncio.create_task(self.upload(self.sid, "lake.md", raw))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                first_read = consumed
+                self.assertLess(first_read, len(texts) * CHUNK_SIZE)
+                self.assertLessEqual(first_read, (MAX_BATCH + 2) * CHUNK_SIZE + READ_SIZE)
+                self.assertEqual(await self.rt.list_documents(self.sid), [])
+                self.chat.ask_stream.return_value = completion("ok")
+                result = await asyncio.wait_for(self.rt.wait(self.rt.submit(self.other, "other")), 4)
+                self.assertEqual(result["answer"], "ok")
+            finally:
+                release.set()
+                doc = await asyncio.wait_for(job, 5)
+        batches = [call.kwargs["input"] for call in create.await_args_list]
+        self.assertEqual([len(batch) for batch in batches], [32, 10, 10, 1])
+        self.assertTrue(all(sum(len(t.encode()) for t in batch) <= BATCH_BYTES for batch in batches))
+        self.assertEqual([t for batch in batches for t in batch], texts)
+        self.assertEqual(doc["chunk_count"], len(texts))
+        self.assertEqual(paths.document_file(self.sid, doc["document_id"]).read_bytes(), raw)
+        self.assertEqual(list(paths.uploads.iterdir()), [])
         with closing(get_connection()) as conn:
-            # Restore the old table layout and a pre-deduplication duplicate.
-            conn.execute("DROP INDEX idx_documents_hash")
-            conn.execute("ALTER TABLE documents DROP COLUMN content_hash")
-            conn.execute("UPDATE documents SET size_bytes=?", (len(raw),))
-            conn.commit()
-            original_chunks = list(conn.execute("SELECT * FROM document_chunks ORDER BY chunk_id"))
-            path.unlink()
-            with self.assertRaisesRegex(RuntimeError, "迁移失败"):
-                init_database()
-            self.assertNotIn("content_hash", [r["name"] for r in conn.execute("PRAGMA table_info(documents)")])
-            path.write_bytes(raw)
-            init_database()
-            self.assertEqual([r[0] for r in conn.execute("SELECT content_hash FROM documents")],
-                             [hashlib.sha256(raw).hexdigest()] * 2)
-            self.assertEqual(list(conn.execute("SELECT * FROM document_chunks ORDER BY chunk_id")), original_chunks)
-            self.assertEqual([r["name"] for r in conn.execute("PRAGMA index_info(idx_documents_hash)")],
-                             ["session_id", "content_hash"])
-            with patch.object(type(paths), "resolve_document_file", side_effect=AssertionError):
-                init_database()
-        expected = min((first, second), key=lambda row: (row["created_at"], row["document_id"]))
-        self.assertEqual((await self.upload(self.sid, "alias.txt", raw))["document_id"], expected["document_id"])
+            self.assertEqual(conn.execute("SELECT content_hash FROM documents").fetchone()[0],
+                             hashlib.sha256(raw).hexdigest())
+            rows = conn.execute("SELECT * FROM document_chunks ORDER BY chunk_index")
+            for i, (row, text) in enumerate(zip(rows, texts, strict=True)):
+                self.assertEqual((row["chunk_index"], row["content"]), (i, text))
+                self.assertEqual(json.loads(row["source"]), dict(type="text", char_start=i * CHUNK_SIZE,
+                                 char_end=(i + 1) * CHUNK_SIZE, line_start=1, line_end=1))
+                vector = (.6, .8) if "lake" in text else (0, 1)
+                self.assertEqual(row["embedding"], struct.pack("<2f", *vector))
+
+    async def test_late_invalid_input_discards_staging(self):
+        for suffix, message in [(b"\xff", "UTF-8"), (b"\0", "NUL"), (b" " * 5000, "连续空白")]:
+            with self.subTest(message=message), patch.object(store, "stage_batch", wraps=store.stage_batch) as save:
+                with self.assertRaisesRegex(DocumentError, message) as error:
+                    await self.upload(self.sid, "late.md", b"x" * 90000 + suffix)
+                self.assertEqual(error.exception.status, 422)
+                save.assert_called_once()
+                self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
+                self.assertEqual(await self.rt.list_documents(self.sid), [])
+                with closing(get_connection()) as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM document_chunks").fetchone())
+
+    async def test_staging_and_final_import_failure(self):
+        original = await self.upload(self.sid, "keep.md", b"keep")
+        paths = get_data_paths()
+        stage = store.stage_batch
+
+        def duplicate_index(path, batch, blobs):
+            if batch[0].chunk_index:
+                batch[-1] = batch[0]
+            stage(path, batch, blobs)
+
+        with patch.object(store, "stage_batch", duplicate_index):
+            with self.assertRaises(sqlite3.IntegrityError):
+                await self.upload(self.sid, "staging.md", b"a" * 68000)
+        self.assertEqual(list(paths.uploads.iterdir()), [])
+        with closing(get_connection()) as conn:
+            conn.execute("""CREATE TRIGGER fail_import BEFORE INSERT ON document_chunks
+                            WHEN NEW.chunk_index = 1 BEGIN SELECT RAISE(ABORT, 'import failed'); END""")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "import failed"):
+                await self.upload(self.sid, "import.md", b"b" * 68000)
+            self.assertEqual(conn.execute("SELECT count(*) FROM document_chunks").fetchone()[0], 1)
+        self.assertEqual(await self.rt.list_documents(self.sid), [original])
+        self.assertEqual(list(paths.uploads.iterdir()), [])
+        self.assertEqual(list(paths.document_dir(self.sid).iterdir()),
+                         [paths.document_file(self.sid, original["document_id"])])
+
+    async def test_cancel_during_directory_creation_and_staging(self):
+        paths = get_data_paths()
+        for target in ("directory", "write"):
+            entered, release = threading.Event(), threading.Event()
+            stage = store.stage_batch
+
+            def hold(path):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError
+                self.assertTrue(path.exists())
+
+            def create(**kwargs):
+                directory = TemporaryDirectory(**kwargs)
+                hold(Path(directory.name))
+                return directory
+
+            def write(path, batch, blobs):
+                hold(path)
+                stage(path, batch, blobs)
+
+            worker = (patch("rag.indexer.TemporaryDirectory", create) if target == "directory"
+                      else patch.object(store, "stage_batch", write))
+            with self.subTest(target=target), worker:
+                job = asyncio.create_task(self.upload(self.sid, "cancel.md", b"x" * 90000))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 4))
+                    job.cancel()
+                    self.assertEqual(await self.rt.list_documents(self.sid), [])
+                    job.cancel()
+                    self.assertFalse(job.done())
+                    self.assertEqual(len(list(paths.uploads.iterdir())), 2)
+                    with self.assertRaises(SessionBusy):
+                        self.rt.submit(self.sid, "busy")
+                finally:
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(job, 5)
+                self.assertEqual(list(paths.uploads.iterdir()), [])
+                self.assertEqual(await self.rt.list_documents(self.sid), [])
+        self.embedding.api.embeddings.create.assert_awaited_once()
+
+    async def test_streaming_peak_memory(self):
+        # tracemalloc 统计整个进程，先排空后台记忆工作。
+        self.rt._memory.stop()
+        await asyncio.wait_for(self.rt._memory_task, 5)
+
+        class Embedding:
+            model, dimension, space_id = "test", 128, "memory"
+
+            async def embed_texts(self, texts):
+                return [[1.0] + [0.0] * (self.dimension - 1) for _ in texts]
+
+        async def measure(count):
+            async def stream():
+                block = b"x" * (MAX_BATCH * CHUNK_SIZE)
+                for _ in range(count // MAX_BATCH):
+                    yield block
+
+            async with receive_file("memory.txt", stream()) as uploaded:
+                tracemalloc.start()
+                try:
+                    result = await self.rt.upload_document(self.sid, uploaded)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+            self.assertEqual(result.document["chunk_count"], count)
+            return peak
+
+        with patch.object(self.rt, "_embedding", Embedding()):
+            small = await measure(64)
+            large = await measure(512)
+        print(f"{platform.python_implementation()} {platform.python_version()} {platform.system()} "
+              f"SQLite {sqlite3.sqlite_version}, tracemalloc bytes: 64 chunks={small}, 512 chunks={large}")
+        self.assertLess(large, small * 3)
 
     async def test_batches_and_malformed_responses(self):
         client = self.embedding
@@ -315,7 +500,14 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
             doc = await self.upload(self.sid,"b.txt",b"b")
             path = directory / doc["document_id"]
             self.assertEqual(path.read_bytes(), b"b")
-            with patch.object(Path, "unlink", side_effect=OSError):
+            unlink = Path.unlink
+
+            def fail_document_cleanup(target, **kwargs):
+                if target == path:
+                    raise OSError("document cleanup failed")
+                unlink(target, **kwargs)
+
+            with patch.object(Path, "unlink", fail_document_cleanup):
                 with self.assertRaisesRegex(DocumentError,"清理失败"):
                     await self.rt.delete_document(self.sid,doc["document_id"])
             self.assertEqual(await self.rt.list_documents(self.sid), [])
@@ -323,29 +515,41 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(DocumentError,"无法确认"):
                     await self.upload(self.sid,"c.txt",b"c")
             self.assertEqual(sorted(p.read_bytes() for p in directory.iterdir()), [b"b",b"c"])
+            self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
 
     async def test_embedding_cancel_or_failure_never_publishes(self):
         gate = asyncio.Event()
+        parsers = []
+
+        def track_parser(path):
+            parser = parse_document(path)
+            parsers.append(parser)
+            return parser
+
         async def held(**kwargs):
             gate.set()
             await asyncio.Event().wait()
         self.embedding.api.embeddings.create.side_effect = held
-        job = asyncio.create_task(self.upload(self.sid,"a.txt",b"a"))
-        try:
-            await asyncio.wait_for(gate.wait(), 4)
-            with self.assertRaises(SessionBusy):
-                await self.rt.delete_document(self.sid,"missing")
-            self.chat.ask_stream.return_value = completion("other")
-            self.assertEqual((await asyncio.wait_for(self.rt.wait(self.rt.submit(self.other,"other")),5))["answer"],"other")
-        finally:
-            job.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await job
+        with patch("rag.indexer.parse_document", track_parser):
+            job = asyncio.create_task(self.upload(self.sid, "a.txt", b"a" * 90000))
+            try:
+                await asyncio.wait_for(gate.wait(), 4)
+                self.assertIsNotNone(parsers[0].gi_frame)
+                with self.assertRaises(SessionBusy):
+                    await self.rt.delete_document(self.sid,"missing")
+                self.chat.ask_stream.return_value = completion("other")
+                self.assertEqual((await asyncio.wait_for(self.rt.wait(self.rt.submit(self.other,"other")),5))["answer"],"other")
+            finally:
+                job.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(job, 5)
+        self.assertIsNone(parsers[0].gi_frame)
         self.embedding.api.embeddings.create.side_effect = [SimpleNamespace(data=[
             SimpleNamespace(index=i,embedding=[1,0]) for i in range(32)]),SimpleNamespace(data=[])]
         with self.assertRaises(DocumentError):
             await self.upload(self.sid,"a.txt",b"a"*66000)
         self.assertFalse(get_data_paths().document_dir(self.sid).exists())
+        self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
         self.assertEqual(await self.rt.list_documents(self.sid), [])
 
     async def test_restart_ties_quota_and_disabled_embedding_reader(self):

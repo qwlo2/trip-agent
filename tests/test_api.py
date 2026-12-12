@@ -119,11 +119,23 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await upload("a.md", b"text")).status_code, 409)
             self.assertEqual((await self.http.get(url)).json(), [])
             self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
-        result = await upload("行程.md", b"lake")
+        create = self.rt._embedding.api.embeddings.create
+        respond = create.side_effect
+
+        async def check_visibility(**kwargs):
+            if create.await_count == 2:
+                self.assertEqual((await self.http.get(url)).json(), [])
+            return await respond(**kwargs)
+
+        create.side_effect = check_visibility
+        raw = b"lake" * 16500
+        result = await upload("行程.md", raw)
         self.assertEqual(result.status_code, 201)
         doc = result.json()
-        duplicate = await upload("别名.txt", b"lake")
+        self.assertEqual(doc["chunk_count"], 33)
+        duplicate = await upload("别名.txt", raw)
         self.assertEqual((duplicate.status_code, duplicate.json()), (200, doc))
+        self.assertEqual(create.await_count, 2)
         self.assertEqual(set(doc), {"filename", "size_bytes", "created_at", "chunk_count", "document_id"})
         self.assertEqual((await self.http.get(url)).json(), [doc])
         self.rt._embedding.api.embeddings.create.side_effect = None

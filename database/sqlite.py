@@ -22,24 +22,6 @@ def init_database() -> None:
     get_data_paths().ensure_directories()
     schema = SCHEMA_PATH.read_text(encoding="utf-8")
     with closing(get_connection()) as conn:
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
-        if columns and "content_hash" not in columns:
-            import hashlib
-            from rag.upload import UPLOAD_BLOCK_SIZE
-
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT")
-                for sid, did, stored in conn.execute("SELECT session_id,document_id,file_path FROM documents"):
-                    try:
-                        path = get_data_paths().resolve_document_file(sid, did, stored)
-                        digest = hashlib.sha256()
-                        with path.open("rb") as file:
-                            while part := file.read(UPLOAD_BLOCK_SIZE):
-                                digest.update(part)
-                    except (ValueError, OSError) as exc:
-                        raise RuntimeError(f"文档哈希迁移失败，请检查原始文件：{did}") from exc
-                    conn.execute("UPDATE documents SET content_hash=? WHERE document_id=?", (digest.hexdigest(), did))
         conn.executescript(schema)
 
 

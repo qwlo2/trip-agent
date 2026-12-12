@@ -1,16 +1,13 @@
-from dataclasses import dataclass
+from collections.abc import Iterator
 from pathlib import Path
+
+READ_SIZE = 8192
 
 
 class DocumentError(ValueError):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
-
-
-@dataclass(frozen=True)
-class ParsedDocument:
-    text: str
 
 
 def validate_filename(filename: str) -> None:
@@ -20,11 +17,16 @@ def validate_filename(filename: str) -> None:
         raise DocumentError(415, "仅支持 TXT 和 Markdown")
 
 
-def parse_document(path: Path, filename: str) -> ParsedDocument:
+def parse_document(path: Path) -> Iterator[str]:
+    has_content = False
     try:
-        text = path.read_bytes().decode("utf-8-sig")
+        with path.open("r", encoding="utf-8-sig", newline="") as file:
+            while text := file.read(READ_SIZE):
+                if "\0" in text:
+                    raise DocumentError(422, "文档为空或包含 NUL")
+                has_content = has_content or not text.isspace()
+                yield text
     except UnicodeDecodeError:
         raise DocumentError(422, "文件必须使用 UTF-8") from None
-    if not text.strip() or "\0" in text:
+    if not has_content:
         raise DocumentError(422, "文档为空或包含 NUL")
-    return ParsedDocument(text)

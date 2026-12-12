@@ -3,10 +3,12 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from uuid import uuid4
 
 from database.sqlite import get_connection
 from data_paths import get_data_paths
+from rag.chunker import Chunk
 from rag.parser import DocumentError
 from session_repository import SessionNotFound
 
@@ -54,21 +56,46 @@ def sync_dir(path):
         os.close(fd)
 
 
-def publish_document(sid, uploaded, chunks, blobs, embedding):
+def init_staging(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA cache_size = -2048")
+        conn.execute("""CREATE TABLE staged_chunks (
+            chunk_index INTEGER PRIMARY KEY,
+            chunk_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            content TEXT NOT NULL,
+            embedding BLOB NOT NULL
+        )""")
+
+
+def stage_batch(path: Path, batch: list[Chunk], blobs: list[bytes]) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA cache_size = -2048")
+        conn.executemany("INSERT INTO staged_chunks VALUES (?,?,?,?,?)", (
+            (chunk.chunk_index, str(uuid4()), json.dumps(chunk.source), chunk.content, blob)
+            for chunk, blob in zip(batch, blobs, strict=True)))
+
+
+def publish_document(sid, uploaded, staging_path, embedding):
     did = str(uuid4())
     paths = get_data_paths()
     path = paths.document_file(sid, did)
-    path.parent.mkdir(exist_ok=True)
-    sync_dir(path.parent.parent)
     created = int(time.time())
     committing = False
     moved = False
     try:
+        path.parent.mkdir(exist_ok=True)
+        sync_dir(path.parent.parent)
         os.replace(uploaded.path, path)
         moved = True
         sync_dir(uploaded.path.parent)
         sync_dir(path.parent)
         with closing(get_connection()) as conn:
+            conn.execute("ATTACH DATABASE ? AS staging", (str(staging_path),))
+            conn.execute("PRAGMA staging.cache_size = -2048")
+            chunk_count, = conn.execute("SELECT count(*) FROM staging.staged_chunks").fetchone()
+            if not chunk_count:
+                raise DocumentError(422, "文档没有可发布的分块")
             conn.execute("BEGIN IMMEDIATE")
             capacity(conn, sid)
             conn.execute("""INSERT INTO documents(document_id,session_id,filename,file_path,size_bytes,
@@ -77,9 +104,10 @@ def publish_document(sid, uploaded, chunks, blobs, embedding):
                 did, sid, uploaded.filename, path.relative_to(paths.root).as_posix(), uploaded.size_bytes,
                 uploaded.content_hash, embedding.model,
                 embedding.dimension, embedding.space_id, created))
-            conn.executemany("INSERT INTO document_chunks VALUES (?,?,?,?,?,?)", (
-                (str(uuid4()), did, c.chunk_index, json.dumps(c.source), c.content, blob)
-                for c, blob in zip(chunks, blobs, strict=True)))
+            conn.execute("""INSERT INTO document_chunks
+                (chunk_id, document_id, chunk_index, source, content, embedding)
+                SELECT chunk_id, ?, chunk_index, source, content, embedding
+                FROM staging.staged_chunks""", (did,))
             committing = True
             conn.commit()
     except Exception:
@@ -87,7 +115,8 @@ def publish_document(sid, uploaded, chunks, blobs, embedding):
             if moved:
                 path.unlink()
             raise
-    return dict(document_id=did, filename=uploaded.filename, size_bytes=uploaded.size_bytes, chunk_count=len(chunks), created_at=created)
+    return dict(document_id=did, filename=uploaded.filename, size_bytes=uploaded.size_bytes,
+                chunk_count=chunk_count, created_at=created)
 
 
 def delete_document(sid, did):
