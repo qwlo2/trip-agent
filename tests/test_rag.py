@@ -6,22 +6,24 @@ import platform
 import sqlite3
 import struct
 import threading
+import time
 import tracemalloc
 import unittest
 from contextlib import closing
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from data_paths import get_data_paths
 from database.sqlite import get_connection
 from rag import store
-from rag.chunker import CHUNK_SIZE, split_chunks
+from rag.chunker import CHUNK_SIZE, Chunk, split_chunks
 from rag.embedding import BATCH_BYTES, MAX_BATCH, EmbeddingClient, decode
 from rag.parser import READ_SIZE, DocumentError, parse_document, validate_filename
 from rag.upload import receive_file, UPLOAD_BLOCK_SIZE
 from rag.snippet import extract_snippet
+from rag.staging import HEADER, MAX_SOURCE_BYTES, read_records, write_batch
 from runtime.manager import RuntimeManager, RuntimeState, SessionBusy
 from session_repository import SessionNotFound, SessionRepository
 from test_compact import completion, response, tool_call
@@ -37,6 +39,66 @@ def mock_client():
     api = AsyncMock()
     api.embeddings.create.side_effect = create
     return EmbeddingClient(api, "mock", 2, "test-v1")
+
+
+class StagingTests(unittest.TestCase):
+    def test_binary_layout_and_round_trip(self):
+        self.assertEqual(HEADER.size, 12)
+        chunks = list(split_chunks(["湖🙂\r\n" * 501]))
+        chunks[0].source["label"] = "杭州"
+        source = json.dumps(chunks[0].source, ensure_ascii=False, separators=(",", ":")).encode()
+        content = chunks[0].content.encode()
+        for dimension in (2, 13):
+            with self.subTest(dimension=dimension), TemporaryFile() as file:
+                blobs = [struct.pack("<f", value) * dimension for value in (.5, -.25)]
+                write_batch(file, chunks, blobs, dimension)
+                file.seek(0)
+                self.assertEqual(file.read(12), struct.pack("<III", 0, len(source), len(content)))
+                self.assertEqual(file.read(len(source)), source)
+                self.assertEqual(file.read(len(content)), content)
+                self.assertEqual(file.read(dimension * 4), blobs[0])
+                file.seek(0)
+                records = read_records(file, dimension, len(chunks))
+                for chunk, blob, record in zip(chunks, blobs, records, strict=True):
+                    index, stored_source, text, vector = record
+                    self.assertEqual((index, json.loads(stored_source), text, vector),
+                                     (chunk.chunk_index, chunk.source, chunk.content, blob))
+
+    def test_invalid_records(self):
+        header = HEADER.pack(0, 2, 1)
+        record = header + b"{}x" + struct.pack("<f", 1)
+        for data, count, message in [
+            (header[:-1], 1, "不完整"),
+            (header + b"{", 1, "不完整"),
+            (header + b"{}", 1, "不完整"),
+            (record[:-1], 1, "不完整"),
+            (record, 2, "不完整"),
+            (record * 2, 1, "多余数据"),
+            (record * 2, 2, "编号不连续"),
+            (HEADER.pack(1, 2, 1), 1, "编号不连续"),
+            (HEADER.pack(0, MAX_SOURCE_BYTES + 1, 1), 1, "字段长度"),
+            (HEADER.pack(0, 2, CHUNK_SIZE * 4 + 1), 1, "字段长度"),
+            (HEADER.pack(0, 0, 1), 1, "字段长度"),
+        ]:
+            with self.subTest(data=data, count=count), TemporaryFile() as file:
+                file.write(data)
+                file.seek(0)
+                with self.assertRaisesRegex(ValueError, message):
+                    for _ in read_records(file, 1, count):
+                        pass
+
+    def test_write_rejects_invalid_fields_and_vector_count(self):
+        chunk = Chunk(0, "x", {})
+        with TemporaryFile() as file:
+            for item, blobs in [
+                (chunk, []),
+                (chunk, [b"abc"]),
+                (Chunk(0, "🙂" * (CHUNK_SIZE + 1), {}), [b"1234"]),
+                (Chunk(0, "x", {"label": "湖" * MAX_SOURCE_BYTES}), [b"1234"]),
+            ]:
+                with self.assertRaises(ValueError):
+                    write_batch(file, [item], blobs, 1)
+            self.assertEqual(file.tell(), 0)
 
 
 class RagTests(unittest.IsolatedAsyncioTestCase):
@@ -185,7 +247,7 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
         with closing(get_connection()) as conn:
             chunks = list(conn.execute("SELECT * FROM document_chunks"))
             with (patch("rag.indexer.parse_document", side_effect=AssertionError),
-                  patch.object(store, "init_staging", side_effect=AssertionError),
+                  patch("rag.indexer.TemporaryFile", side_effect=AssertionError),
                   patch.object(store, "MAX_DOCUMENTS", 1)):
                 self.assertEqual(await self.upload(self.sid, "alias.md", b"text"), doc)
                 self.embedding.space_id = "changed"
@@ -216,8 +278,8 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
         entered, release = asyncio.Event(), asyncio.Event()
         create = self.embedding.api.embeddings.create
         respond = create.side_effect
-        stage = store.stage_batch
         staged = 0
+        staging = None
 
         def observe(path):
             nonlocal consumed
@@ -231,22 +293,23 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(release.wait(), 5)
             return await respond(**kwargs)
 
-        def save(path, batch, blobs):
-            nonlocal staged
+        def save(file, batch, blobs, dimension):
+            nonlocal staged, staging
             if not staged:
+                staging = file
                 self.assertEqual(consumed, first_read)
+            self.assertIs(file, staging)
             self.assertEqual(batch[0].chunk_index, staged)
-            stage(path, batch, blobs)
+            start = file.tell()
+            write_batch(file, batch, blobs, dimension)
             staged += len(batch)
-            self.assertTrue(path.is_file())
-            with closing(sqlite3.connect(path)) as conn:
-                self.assertEqual(conn.execute("SELECT count(*) FROM staged_chunks").fetchone()[0], staged)
+            self.assertGreater(file.tell(), start)
             with closing(get_connection()) as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM document_chunks").fetchone()[0], 0)
             self.assertEqual(store.list_documents(self.sid), [])
 
         create.side_effect = embed
-        with patch("rag.indexer.parse_document", observe), patch.object(store, "stage_batch", save):
+        with patch("rag.indexer.parse_document", observe), patch("rag.indexer.write_batch", save):
             job = asyncio.create_task(self.upload(self.sid, "lake.md", raw))
             try:
                 await asyncio.wait_for(entered.wait(), 5)
@@ -260,6 +323,8 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 doc = await asyncio.wait_for(job, 5)
+        self.assertTrue(staging.closed)
+        self.assertEqual(staged, len(texts))
         batches = [call.kwargs["input"] for call in create.await_args_list]
         self.assertEqual([len(batch) for batch in batches], [32, 10, 10, 1])
         self.assertTrue(all(sum(len(t.encode()) for t in batch) <= BATCH_BYTES for batch in batches))
@@ -280,11 +345,12 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_late_invalid_input_discards_staging(self):
         for suffix, message in [(b"\xff", "UTF-8"), (b"\0", "NUL"), (b" " * 5000, "连续空白")]:
-            with self.subTest(message=message), patch.object(store, "stage_batch", wraps=store.stage_batch) as save:
+            with self.subTest(message=message), patch("rag.indexer.write_batch", wraps=write_batch) as save:
                 with self.assertRaisesRegex(DocumentError, message) as error:
                     await self.upload(self.sid, "late.md", b"x" * 90000 + suffix)
                 self.assertEqual(error.exception.status, 422)
                 save.assert_called_once()
+                self.assertTrue(save.call_args.args[0].closed)
                 self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
                 self.assertEqual(await self.rt.list_documents(self.sid), [])
                 with closing(get_connection()) as conn:
@@ -293,17 +359,25 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
     async def test_staging_and_final_import_failure(self):
         original = await self.upload(self.sid, "keep.md", b"keep")
         paths = get_data_paths()
-        stage = store.stage_batch
 
-        def duplicate_index(path, batch, blobs):
+        def fail_write(file, batch, blobs, dimension):
+            if batch[0].chunk_index == 0:
+                return write_batch(file, batch, blobs, dimension)
+            with patch.object(file, "write", side_effect=OSError("write failed")):
+                write_batch(file, batch, blobs, dimension)
+
+        def duplicate_index(file, batch, blobs, dimension):
             if batch[0].chunk_index:
                 batch[-1] = batch[0]
-            stage(path, batch, blobs)
+            write_batch(file, batch, blobs, dimension)
 
-        with patch.object(store, "stage_batch", duplicate_index):
-            with self.assertRaises(sqlite3.IntegrityError):
-                await self.upload(self.sid, "staging.md", b"a" * 68000)
-        self.assertEqual(list(paths.uploads.iterdir()), [])
+        for writer, error, message in [(fail_write, OSError, "write failed"),
+                                       (duplicate_index, ValueError, "编号不连续")]:
+            with self.subTest(writer=writer), patch("rag.indexer.write_batch", writer):
+                with self.assertRaisesRegex(error, message):
+                    await self.upload(self.sid, "staging.md", b"a" * 68000)
+                self.assertEqual(list(paths.uploads.iterdir()), [])
+                self.assertEqual(await self.rt.list_documents(self.sid), [original])
         with closing(get_connection()) as conn:
             conn.execute("""CREATE TRIGGER fail_import BEFORE INSERT ON document_chunks
                             WHEN NEW.chunk_index = 1 BEGIN SELECT RAISE(ABORT, 'import failed'); END""")
@@ -312,32 +386,47 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM document_chunks").fetchone()[0], 1)
         self.assertEqual(await self.rt.list_documents(self.sid), [original])
         self.assertEqual(list(paths.uploads.iterdir()), [])
-        self.assertEqual(list(paths.document_dir(self.sid).iterdir()),
-                         [paths.document_file(self.sid, original["document_id"])])
+        kept = paths.document_file(self.sid, original["document_id"])
+        self.assertEqual(list(paths.document_dir(self.sid).iterdir()), [kept])
+        self.assertEqual(kept.read_bytes(), b"keep")
 
-    async def test_cancel_during_directory_creation_and_staging(self):
+    async def test_flush_or_seek_failure_precedes_file_move(self):
+        for operation in ("flush", "seek"):
+            with self.subTest(operation=operation), TemporaryFile() as file:
+                with (patch("rag.indexer.TemporaryFile", return_value=file),
+                      patch.object(file, operation, side_effect=OSError(operation))):
+                    with self.assertRaisesRegex(OSError, operation):
+                        await self.upload(self.sid, "flush.md", b"data")
+                self.assertTrue(file.closed)
+                self.assertFalse(get_data_paths().document_dir(self.sid).exists())
+                self.assertEqual(list(get_data_paths().uploads.iterdir()), [])
+                self.assertEqual(await self.rt.list_documents(self.sid), [])
+
+    async def test_cancel_during_file_creation_and_staging(self):
         paths = get_data_paths()
-        for target in ("directory", "write"):
+        for target in ("create", "write"):
             entered, release = threading.Event(), threading.Event()
-            stage = store.stage_batch
+            staging = None
 
-            def hold(path):
+            def hold(file):
+                nonlocal staging
+                staging = file
                 entered.set()
                 if not release.wait(5):
                     raise TimeoutError
-                self.assertTrue(path.exists())
+                self.assertFalse(file.closed)
 
             def create(**kwargs):
-                directory = TemporaryDirectory(**kwargs)
-                hold(Path(directory.name))
-                return directory
+                file = TemporaryFile(**kwargs)
+                hold(file)
+                return file
 
-            def write(path, batch, blobs):
-                hold(path)
-                stage(path, batch, blobs)
+            def write(file, batch, blobs, dimension):
+                hold(file)
+                write_batch(file, batch, blobs, dimension)
 
-            worker = (patch("rag.indexer.TemporaryDirectory", create) if target == "directory"
-                      else patch.object(store, "stage_batch", write))
+            worker = (patch("rag.indexer.TemporaryFile", create) if target == "create"
+                      else patch("rag.indexer.write_batch", write))
             with self.subTest(target=target), worker:
                 job = asyncio.create_task(self.upload(self.sid, "cancel.md", b"x" * 90000))
                 try:
@@ -346,13 +435,14 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.rt.list_documents(self.sid), [])
                     job.cancel()
                     self.assertFalse(job.done())
-                    self.assertEqual(len(list(paths.uploads.iterdir())), 2)
+                    self.assertFalse(staging.closed)
                     with self.assertRaises(SessionBusy):
                         self.rt.submit(self.sid, "busy")
                 finally:
                     release.set()
                     with self.assertRaises(asyncio.CancelledError):
                         await asyncio.wait_for(job, 5)
+                self.assertTrue(staging.closed)
                 self.assertEqual(list(paths.uploads.iterdir()), [])
                 self.assertEqual(await self.rt.list_documents(self.sid), [])
         self.embedding.api.embeddings.create.assert_awaited_once()
@@ -364,31 +454,47 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
 
         class Embedding:
             model, dimension, space_id = "test", 128, "memory"
+            max_batch = 0
 
             async def embed_texts(self, texts):
+                self.max_batch = max(self.max_batch, len(texts))
                 return [[1.0] + [0.0] * (self.dimension - 1) for _ in texts]
 
         async def measure(count):
+            size = 0
+            embedding = Embedding()
+
+            def save(file, batch, blobs, dimension):
+                nonlocal size
+                write_batch(file, batch, blobs, dimension)
+                size = file.tell()
+
             async def stream():
                 block = b"x" * (MAX_BATCH * CHUNK_SIZE)
                 for _ in range(count // MAX_BATCH):
                     yield block
 
-            async with receive_file("memory.txt", stream()) as uploaded:
-                tracemalloc.start()
-                try:
-                    result = await self.rt.upload_document(self.sid, uploaded)
-                    peak = tracemalloc.get_traced_memory()[1]
-                finally:
-                    tracemalloc.stop()
+            with patch.object(self.rt, "_embedding", embedding), patch("rag.indexer.write_batch", save):
+                async with receive_file("memory.txt", stream()) as uploaded:
+                    tracemalloc.start()
+                    try:
+                        start = time.perf_counter()
+                        result = await self.rt.upload_document(self.sid, uploaded)
+                        elapsed = time.perf_counter() - start
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
             self.assertEqual(result.document["chunk_count"], count)
-            return peak
+            self.assertEqual(embedding.max_batch, MAX_BATCH)
+            print(f"{count} chunks: staging={size} B, peak={peak} B, "
+                  f"max_batch={embedding.max_batch}, elapsed={elapsed:.4f} s")
+            return peak, size
 
-        with patch.object(self.rt, "_embedding", Embedding()):
-            small = await measure(64)
-            large = await measure(512)
         print(f"{platform.python_implementation()} {platform.python_version()} {platform.system()} "
-              f"SQLite {sqlite3.sqlite_version}, tracemalloc bytes: 64 chunks={small}, 512 chunks={large}")
+              f"SQLite {sqlite3.sqlite_version}")
+        small, small_size = await measure(64)
+        large, large_size = await measure(512)
+        self.assertGreater(large_size, small_size)
         self.assertLess(large, small * 3)
 
     async def test_batches_and_malformed_responses(self):
@@ -450,13 +556,17 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_publish_cancel_and_shutdown(self):
         entered, release = threading.Event(), threading.Event()
-        publish = store.publish_document
-        def held(*args):
+        staging = None
+
+        def held(file, dimension, chunk_count):
+            nonlocal staging
+            staging = file
             entered.set()
             if not release.wait(5):
                 raise TimeoutError
-            return publish(*args)
-        with patch.object(store, "publish_document", held):
+            yield from read_records(file, dimension, chunk_count)
+
+        with patch.object(store, "read_records", held):
             task = asyncio.create_task(self.upload(self.sid, "a.md", b"text"))
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 4))
@@ -473,9 +583,11 @@ class RagTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(closing_started.wait(), 4)
                 self.assertEqual(self.rt.state, RuntimeState.CLOSING)
                 self.embedding.api.close.assert_not_awaited()
+                self.assertFalse(staging.closed)
             finally:
                 release.set()
             self.assertEqual((await asyncio.wait_for(task, 5))["chunk_count"],1)
+            self.assertTrue(staging.closed)
             await asyncio.wait_for(shutdown, 5)
             self.embedding.api.close.assert_awaited_once()
 

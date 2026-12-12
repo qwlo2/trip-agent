@@ -84,14 +84,21 @@ memmory
         上传与查重
             上传模块逐块写入 uploads/ 并计算 SHA-256，单文件上限为 1 MiB。
             接收完毕后 Runtime 取得 Session Owner 并按本会话的哈希查重，重复文件直接复用。
-            新文档从建立暂存目录到清理完毕一直持有同一份 Semaphore 许可。
+            新文档从创建临时索引文件到清理完毕一直持有同一份 Semaphore 许可。
 
         流式索引构建
             Parser 按 UTF-8 增量解码，跳过开头的 BOM，每次最多读取 8192 个字符。
             Chunker 保留原始换行，按 LF 统计行号。当前窗口和前瞻窗口各 2000 个字符。
             后一窗口全为空白时，尽量把当前窗口末尾的非空白字符留给下一块。
             Indexer 通过 blocking() 拉取一批原文，最多 32 块且 UTF-8 总长度不超过 64 KiB。
-            采用临时文件，格式为12字节 Header + UTF-8 Source + UTF-8 Content + 原始 float32 BLOB，无误再迁移到sqlite
+            采用临时文件格式为12字节 Header + UTF-8 Source + UTF-8 Content + 原始 float32 BLOB
+             （但是在100mb及以上时在解码阶段很慢，暂时没有测试）
+        正式发布与清理
+            全部批次成功后执行 flush 和 seek(0)，再原子移动原件并同步目录。正式写事务从此后开始。
+            executemany 顺序消费生成器，逐条校验编号、长度及记录总数，导入时生成 chunk_id。
+            文档和所有分块在一次事务中提交。中途失败会回滚，提交结果无法确认时保留原件。
+            ExitStack 等待同步工作结束后关闭生成器和暂存文件。临时索引不执行 fsync，不支持崩溃恢复。
+            TemporaryFile 的磁盘形态和异常退出清理取决于操作系统与文件系统，崩溃可能留下上传原件或孤立的正式文件。
 
         检索
             search_documents 在当前会话内检索原文向量，为 Top-K 分块动态提取摘要。

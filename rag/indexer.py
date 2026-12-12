@@ -1,8 +1,7 @@
 import struct
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryFile
 
 from data_paths import get_data_paths
 from database.sqlite import get_connection
@@ -12,6 +11,7 @@ from rag.retriever import check_space, spaces
 from rag.chunker import Chunk, split_chunks
 from rag.embedding import BATCH_BYTES, MAX_BATCH
 from rag.parser import DocumentError, parse_document
+from rag.staging import write_batch
 
 
 def existing_document(sid, content_hash, embedding):
@@ -54,22 +54,22 @@ async def index_document(session_id, uploaded, embedding):
     stack = ExitStack()
 
     def open_pipeline():
-        directory = stack.enter_context(TemporaryDirectory(prefix="staging-", dir=get_data_paths().uploads))
-        path = Path(directory) / "index.db"
-        store.init_staging(path)
+        staging = stack.enter_context(TemporaryFile(mode="w+b", dir=get_data_paths().uploads))
         texts = stack.enter_context(closing(parse_document(uploaded.path)))
         chunks = stack.enter_context(closing(split_chunks(texts)))
         batches = stack.enter_context(closing(iter_batches(chunks)))
-        return path, batches
+        return staging, batches
 
     try:
-        path, batches = await blocking(open_pipeline)
+        staging, batches = await blocking(open_pipeline)
+        chunk_count = 0
         while (batch := await blocking(next, batches, None)) is not None:
             vectors = await embedding.embed_texts([chunk.content for chunk in batch])
             blobs = await blocking(encode, vectors, embedding.dimension)
-            await blocking(store.stage_batch, path, batch, blobs)
+            await blocking(write_batch, staging, batch, blobs, embedding.dimension)
+            chunk_count += len(batch)
             del batch, vectors, blobs
-        return await blocking(store.publish_document, session_id, uploaded, path, embedding,
+        return await blocking(store.publish_document, session_id, uploaded, staging, embedding, chunk_count,
                               finish_on_cancel=True)
     finally:
         await blocking(stack.close, finish_on_cancel=True)
